@@ -1,0 +1,10 @@
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+*.so
+*.o
+.pytest_cache/
+tests/cpu_emu/emu_generic_megamoe
+.jit_cache/

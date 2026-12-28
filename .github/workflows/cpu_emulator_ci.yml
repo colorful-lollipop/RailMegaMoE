@@ -1,0 +1,29 @@
+name: CPU Concurrency Emulator & Packaging CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  cpu-bit-exact-emulator:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify pure-Python metadata packaging & kernel revision digest
+        env:
+          RAIL_MEGAMOE_SKIP_EXT_BUILD: "1"
+        run: |
+          python3 -m pip install --upgrade pip setuptools wheel
+          python3 -m pip install --no-build-isolation -e .
+          python3 -B -c "import rail_megamoe as rmm; rev = rmm.compute_kernel_revision(); print('Revision:', rev); assert len(rev) == 64"
+
+      - name: Run 16-thread C++20 bit-exact concurrency & NPUGraph emulator (174 cases)
+        run: |
+          python3 -B tests/cpu_emu/run_cpu_ci.py

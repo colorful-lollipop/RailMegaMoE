@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rail-megamoe"
+version = "0.1.0"
+description = "Single-kernel 2-level hierarchical tile-pipelined MegaMoE & full sublayer fusion for Ascend 950PR NPUs"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "RailMegaMoE Contributors" },
+]
+keywords = ["ascend", "npu", "moe", "megamoe", "deepgemm", "deepep", "mxfp4", "mxfp8", "vllm"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/colorful-lollipop/RailMegaMoE"
+Repository = "https://github.com/colorful-lollipop/RailMegaMoE"
+Issues = "https://github.com/colorful-lollipop/RailMegaMoE/issues"
