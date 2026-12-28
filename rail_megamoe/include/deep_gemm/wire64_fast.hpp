@@ -469,4 +469,14 @@ __simd_vf__ inline void vf_add_exit_residual_bf16(__ubuf__ bfloat16_t* inout,
     }
 }
 
+__simd_vf__ inline void vf_zero_bf16_row(__ubuf__ bfloat16_t* dst, uint32_t width) {
+    auto m16 = asc_create_mask_b16(PAT_ALL);
+    vector_bfloat16_t zero_bf16;
+    asc_duplicate_scalar(zero_bf16, 0);
+    auto out_ptr = dst;
+    for (uint32_t i = 0; i < width; i += 128) {
+        asc_storealign_postupdate(out_ptr, zero_bf16, 128, m16);
+    }
+}
+
 } // namespace deep_gemm::mega_moe

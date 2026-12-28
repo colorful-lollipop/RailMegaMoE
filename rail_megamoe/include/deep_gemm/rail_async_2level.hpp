@@ -131,18 +131,27 @@ __aicore__ __forceinline__ T rail_load(__gm__ const T* addr) {
 }
 
 // Scoped-outer uncached wait ONLY for remote-written (cross-PCIe / remote-UB) epoch cells!
-__aicore__ __forceinline__ void rail_wait_pcie_ge(__gm__ const uint64_t* cell,
-                                                  uint64_t target,
-                                                  uint32_t domain_or_rank) {
+__aicore__ __forceinline__ uint64_t rail_wait_pcie_ge_ret(__gm__ const uint64_t* cell,
+                                                          uint64_t target,
+                                                          uint32_t domain_or_rank) {
+    uint64_t observed = 0ull;
 #ifdef __CCE__
     asc_set_scalar_cache_mode(asc_load_l2_cache_mode::NOTALLOC_CLEAN);
 #endif
     comm::wait_until([&]() __aicore__ {
-        return asc_load_dev(const_cast<__gm__ uint64_t*>(cell)) >= target;
+        observed = asc_load_dev(const_cast<__gm__ uint64_t*>(cell));
+        return observed >= target;
     }, [&]() __aicore__ { comm::print_local_timeout(domain_or_rank); });
 #ifdef __CCE__
     asc_set_scalar_cache_mode(asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
 #endif
+    return observed;
+}
+
+__aicore__ __forceinline__ void rail_wait_pcie_ge(__gm__ const uint64_t* cell,
+                                                  uint64_t target,
+                                                  uint32_t domain_or_rank) {
+    (void)rail_wait_pcie_ge_ret(cell, target, domain_or_rank);
 }
 
 // 64-byte cacheline-isolated monotonic epoch cell (1 writer per cell)
@@ -227,8 +236,9 @@ struct RailControlBlock {
     RailCacheLine local_t3_aiv0_cnt;        // [7552 .. 7616) AIV0-only t3 push completion counter (when AIV1 releases at t2!)
     RailCacheLine local_mask_ready_cnt;     // [7616 .. 7680) Formal ordering certificate for `local_row_topk_mask` writers!
     RailCacheLine ub_tp2_rs_ready;          // [7680 .. 7744) Intra-UB2 TP2 ReduceScatter peer arrival epoch
-    RailCacheLine ub_tp2_ag_ready;          // [7744 .. 7808) Intra-UB2 TP2 AllGather peer arrival epoch
-    uint8_t pad_before_sublayer[896 - 704]; // [7808 .. 8000)
+    RailCacheLine ub_tp2_ag_ready;          // [7744 .. 7808) Intra-UB2 TP2 AllGather peer arrival tag ((epoch << 1) | local_skip)
+    RailCacheLine local_tp2_peer_skipped;   // [7808 .. 7872) Local L2-cached peer-skip bit published by AIV 0
+    uint8_t pad_before_sublayer[896 - 768]; // [7872 .. 8000)
     uint64_t sublayer_desc[12];             // [8000 .. 8096) Optional sublayer fusion pointers & config!
     uint8_t pad_to_8k[8192 - 8096];         // [8096 .. 8192)
 };
@@ -900,10 +910,12 @@ __aicore__ inline uint32_t rail_classify_and_push_meta(__gm__ uint8_t* buffer,
     const bool has_gate = (rdesc.gate_weight != nullptr);
 
     // Round-21 Low-Concurrency Idle-DP Fast Bypass (`C = 1, 2, 4`):
-    // When all local rows on this DP engine are dummy (`local_skip == true`), bypass local Entry Norm/Quant,
-    // AIC MegaGate, and 37.75 MB W8A8 SharedExpert completely, while still honouring cross-PCIe `credit_ack`
-    // and publishing `{bm_lo=0, bm_hi=0, num_rows=rows, epoch}` so active DP engines' routed tokens run immediately!
+    // When all local rows on this rank are dummy (`local_skip == true`), bypass local Entry Norm/Quant,
+    // AIC MegaGate, and 37.75 MB W8A8 SharedExpert completely, while still completing any asymmetric TP2
+    // entry ReduceScatter peer exchange, honouring cross-PCIe `credit_ack`, and publishing `{bm=0, num_rows=rows, epoch}`!
     if (local_skip) {
+        if (has_tp2_rs && rdesc.tp2_local_rows > 0u)
+            rail_tp2_entry_rs_exchange<Spec, ws>(buffer, sym_buffer, rdesc, aiv_idx, epoch);
         if (aiv_idx == 0u)
             rail_record_cycle_probe<ws, 2>(buffer);
         for (uint32_t r = aiv_idx; r < rows; r += kNumAIVs)
@@ -3485,6 +3497,24 @@ __aicore__ inline void rail_unified_56aiv_return_and_merge(__gm__ uint8_t* buffe
 //     `next_ag_out` IN OVERLAP with peer UB2 arrival!
 //   - Uses adaptive coalesced burst width (`2 KiB` at `B<=4`, `6 KiB` half-row at `B=8..24`, `12 KiB` full-row at `B>=32`)
 //     for `local_ag_inbox -> next_ag_out`, slashing `NOTALLOC_CLEAN` UB2 read transactions by 6x-12x!
+// Zeroes `[0 .. num_rows) * Spec::kHidden` BF16 elements in GM across all 56 AIVs.
+// Invoked only on idle ranks (`local_skip` or `peer_skipped`) so busy ranks pay strictly 0.00 us.
+template <typename Spec>
+__aicore__ inline void rail_zero_gm_bf16_rows(__gm__ bfloat16_t* dst,
+                                              uint32_t num_rows,
+                                              uint32_t aiv_idx) {
+    if (dst == nullptr || num_rows == 0u)
+        return;
+    auto ub_zero = reinterpret_cast<__ubuf__ bfloat16_t*>(0u);
+    vf_zero_bf16_row(ub_zero, Spec::kHidden);
+    asc_sync_pipe(PIPE_ALL);
+    for (uint32_t r = aiv_idx; r < num_rows; r += kNumAIVs) {
+        copy_ub_to_gm(dst + static_cast<uint64_t>(r) * Spec::kHidden,
+                      ub_zero, 1, Spec::kHidden, Spec::kHidden * sizeof(bfloat16_t), kRailWriteThroughShare);
+    }
+    asc_sync_pipe(PIPE_ALL);
+}
+
 template <typename Spec, const auto& ws>
 __aicore__ inline void rail_tp2_exit_norm_allgather(__gm__ uint8_t* buffer,
                                                     const layout::SymBuffer<>& sym_buffer,
@@ -3492,11 +3522,19 @@ __aicore__ inline void rail_tp2_exit_norm_allgather(__gm__ uint8_t* buffer,
                                                     uint32_t aiv_idx,
                                                     uint64_t epoch,
                                                     bool local_skip = false) {
-    if (local_skip || rdesc.next_rms_weight == nullptr || rdesc.next_ag_out == nullptr)
-        return;
     const uint32_t ag_rows = rdesc.tp2_local_rows;
-    if (ag_rows == 0u)
+    const bool has_exit_ag = (rdesc.next_rms_weight != nullptr && rdesc.next_ag_out != nullptr && ag_rows > 0u);
+    if (!has_exit_ag) {
+        if (!local_skip)
+            return;
+        // Idle rank on `sublayer` / `sublayer_rs`: deterministically zero uninitialized `empty_like` outputs
+        // so downstream layers never observe stale HBM NaN/Inf on padded slices, at 0.00 us cost on busy ranks.
+        rail_zero_gm_bf16_rows<Spec>(rdesc.output, rdesc.rows, aiv_idx);
+        if (rdesc.residual_out != nullptr && rdesc.residual_out != rdesc.output)
+            rail_zero_gm_bf16_rows<Spec>(rdesc.residual_out, rdesc.rows, aiv_idx);
+        asc_sync_data_barrier(DSB_DDR);
         return;
+    }
 
     auto ctl = rail_ctl<ws>(buffer);
     const uint32_t my_ub_rank = sym_buffer.rank_idx;
@@ -3506,6 +3544,8 @@ __aicore__ inline void rail_tp2_exit_norm_allgather(__gm__ uint8_t* buffer,
     auto peer_ub = sym_buffer.map(buffer, peer_ub_rank);
     auto remote_ag_dst = rail_tp2_ag_slot<Spec, ws>(peer_ub, epoch);
     auto local_ag_inbox = rail_tp2_ag_slot<Spec, ws>(buffer, epoch);
+    const uint64_t ag_epoch_base = epoch << 1u;
+    const uint64_t my_ag_tag = ag_epoch_base | (local_skip ? 1ull : 0ull);
 
     // Wait for all 56 AIVs to finish `rail_merge` stores into `rdesc.output`
     asc_sync_pipe(PIPE_ALL);
@@ -3520,75 +3560,99 @@ __aicore__ inline void rail_tp2_exit_norm_allgather(__gm__ uint8_t* buffer,
     static_assert(kNormAllOff + kMaxRowsPerAiv * kBf16RowBytes <= UBSizeBytes - 256u,
                   "TP2 coalesced remote-first exit norm+AG UB overflow");
 
-    constexpr float kInvWidth = 1.0f / static_cast<float>(Spec::kHidden);
-    auto ub_gamma = reinterpret_cast<__ubuf__ bfloat16_t*>(0u);
+    if (local_skip) {
+        // Idle rank on `sublayer_ag`: skip RMSNorm and remote UB2 payload write, immediately publish
+        // skip-encoded UB2 tag `((epoch << 1) | 1)` so an active TP peer never deadlocks, and zero local
+        // outputs in overlap with peer arrival.
+        if (aiv_idx == 0u) {
+            rail_store_remote_cl_uncached(&rail_ctl<ws>(peer_ub)->ub_tp2_ag_ready, my_ag_tag);
+        }
+        rail_zero_gm_bf16_rows<Spec>(rdesc.output, rdesc.rows, aiv_idx);
+        if (rdesc.residual_out != nullptr && rdesc.residual_out != rdesc.output)
+            rail_zero_gm_bf16_rows<Spec>(rdesc.residual_out, rdesc.rows, aiv_idx);
+        rail_zero_gm_bf16_rows<Spec>(
+            rdesc.next_ag_out + static_cast<uint64_t>(tp_rank * ag_rows) * Spec::kHidden, ag_rows, aiv_idx);
+    } else {
+        constexpr float kInvWidth = 1.0f / static_cast<float>(Spec::kHidden);
+        auto ub_gamma = reinterpret_cast<__ubuf__ bfloat16_t*>(0u);
 
-    // Phase 1: Normalize owned rows into UB-resident `ub_norm_all` and push ONLY `remote_ag_dst` (12 KiB coalesced!) first!
-    if (aiv_idx < ag_rows) {
-        copy_gm_to_ub(ub_gamma, const_cast<__gm__ bfloat16_t*>(rdesc.next_rms_weight),
-                      1, Spec::kHidden, Spec::kHidden * sizeof(bfloat16_t),
-                      asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
-        asc_sync_pipe(PIPE_ALL);
-
-        constexpr PipeEvent<PIPE_MTE2, PIPE_V> kAgNormLoadDone{6};
-        constexpr PipeEvent<PIPE_V, PIPE_MTE3> kAgNormComputeDone{6};
-        constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kAgNormStoreDone{6};
-        set_flags<PIPE_MTE3, PIPE_MTE2, 2, 6>();
-        uint32_t rstep = 0u;
-
-        for (uint32_t r = aiv_idx; r < ag_rows; r += kNumAIVs) {
-            const uint32_t slot = rstep++;
-            const uint32_t stage = slot & 1u;
-            auto ub_x = reinterpret_cast<__ubuf__ bfloat16_t*>(kXStageOff + stage * kBf16RowBytes);
-            auto ub_norm = reinterpret_cast<__ubuf__ bfloat16_t*>(kNormAllOff + slot * kBf16RowBytes);
-
-            wait<PIPE_MTE3, PIPE_MTE2>(kAgNormStoreDone, stage);
-            copy_gm_to_ub(ub_x, rdesc.output + static_cast<uint64_t>(r) * Spec::kHidden,
+        // Phase 1: Normalize owned rows into UB-resident `ub_norm_all` and push ONLY `remote_ag_dst` (12 KiB coalesced!) first!
+        if (aiv_idx < ag_rows) {
+            copy_gm_to_ub(ub_gamma, const_cast<__gm__ bfloat16_t*>(rdesc.next_rms_weight),
                           1, Spec::kHidden, Spec::kHidden * sizeof(bfloat16_t),
                           asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
-            notify<PIPE_MTE2, PIPE_V>(kAgNormLoadDone, stage);
-            wait<PIPE_MTE2, PIPE_V>(kAgNormLoadDone, stage);
+            asc_sync_pipe(PIPE_ALL);
 
-            vf_fused_rmsnorm_only_row(ub_x, ub_x, ub_gamma, ub_norm, Spec::kHidden, kInvWidth, rdesc.next_rms_eps, false);
-            notify<PIPE_V, PIPE_MTE3>(kAgNormComputeDone, stage);
-            wait<PIPE_V, PIPE_MTE3>(kAgNormComputeDone, stage);
+            constexpr PipeEvent<PIPE_MTE2, PIPE_V> kAgNormLoadDone{6};
+            constexpr PipeEvent<PIPE_V, PIPE_MTE3> kAgNormComputeDone{6};
+            constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kAgNormStoreDone{6};
+            set_flags<PIPE_MTE3, PIPE_MTE2, 2, 6>();
+            uint32_t rstep = 0u;
 
-            copy_ub_to_gm(remote_ag_dst + static_cast<uint64_t>(r) * Spec::kHidden,
-                          ub_norm, 1, Spec::kHidden, Spec::kHidden * sizeof(bfloat16_t),
-                          asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-            notify<PIPE_MTE3, PIPE_MTE2>(kAgNormStoreDone, stage);
+            for (uint32_t r = aiv_idx; r < ag_rows; r += kNumAIVs) {
+                const uint32_t slot = rstep++;
+                const uint32_t stage = slot & 1u;
+                auto ub_x = reinterpret_cast<__ubuf__ bfloat16_t*>(kXStageOff + stage * kBf16RowBytes);
+                auto ub_norm = reinterpret_cast<__ubuf__ bfloat16_t*>(kNormAllOff + slot * kBf16RowBytes);
+
+                wait<PIPE_MTE3, PIPE_MTE2>(kAgNormStoreDone, stage);
+                copy_gm_to_ub(ub_x, rdesc.output + static_cast<uint64_t>(r) * Spec::kHidden,
+                              1, Spec::kHidden, Spec::kHidden * sizeof(bfloat16_t),
+                              asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                notify<PIPE_MTE2, PIPE_V>(kAgNormLoadDone, stage);
+                wait<PIPE_MTE2, PIPE_V>(kAgNormLoadDone, stage);
+
+                vf_fused_rmsnorm_only_row(ub_x, ub_x, ub_gamma, ub_norm, Spec::kHidden, kInvWidth, rdesc.next_rms_eps, false);
+                notify<PIPE_V, PIPE_MTE3>(kAgNormComputeDone, stage);
+                wait<PIPE_V, PIPE_MTE3>(kAgNormComputeDone, stage);
+
+                copy_ub_to_gm(remote_ag_dst + static_cast<uint64_t>(r) * Spec::kHidden,
+                              ub_norm, 1, Spec::kHidden, Spec::kHidden * sizeof(bfloat16_t),
+                              asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                notify<PIPE_MTE3, PIPE_MTE2>(kAgNormStoreDone, stage);
+            }
+            wait_flags<PIPE_MTE3, PIPE_MTE2, 2, 6>();
         }
-        wait_flags<PIPE_MTE3, PIPE_MTE2, 2, 6>();
+
+        asc_sync_pipe(PIPE_ALL);
+        asc_sync_data_barrier(DSB_DDR);
+        asc_sync_inter_arrive(PIPE_MTE3, 14);
+        asc_sync_inter_wait(PIPE_S, 14);
+
+        // Phase 2: Flush & signal UB2 peer IMMEDIATELY on `aiv_idx == 0`, while writing UB-resident `ub_norm_all`
+        //          to local `next_ag_out` (12 KiB coalesced!) in 100% overlap with peer UB2 arrival!
+        if (aiv_idx == 0u) {
+            rail_flush_one_peer<ws>(peer_ub);
+            rail_store_remote_cl_uncached(&rail_ctl<ws>(peer_ub)->ub_tp2_ag_ready, my_ag_tag);
+        }
+        if (aiv_idx < ag_rows) {
+            uint32_t slot = 0u;
+            for (uint32_t r = aiv_idx; r < ag_rows; r += kNumAIVs, ++slot) {
+                auto ub_norm = reinterpret_cast<__ubuf__ bfloat16_t*>(kNormAllOff + slot * kBf16RowBytes);
+                copy_ub_to_gm(rdesc.next_ag_out + static_cast<uint64_t>(tp_rank * ag_rows + r) * Spec::kHidden,
+                              ub_norm, 1, Spec::kHidden, Spec::kHidden * sizeof(bfloat16_t), kRailWriteThroughShare);
+            }
+        }
     }
 
+    if (aiv_idx == 0u) {
+        const uint64_t peer_tag = rail_wait_pcie_ge_ret(&ctl->ub_tp2_ag_ready.value, ag_epoch_base, rdesc.my_domain);
+        asc_store_dev(&ctl->local_tp2_peer_skipped.value, peer_tag & 1ull);
+    }
     asc_sync_pipe(PIPE_ALL);
-    asc_sync_data_barrier(DSB_DDR);
     asc_sync_inter_arrive(PIPE_MTE3, 14);
     asc_sync_inter_wait(PIPE_S, 14);
-
-    // Phase 2: Flush & signal UB2 peer IMMEDIATELY on `aiv_idx == 0`, while writing UB-resident `ub_norm_all`
-    //          to local `next_ag_out` (12 KiB coalesced!) in 100% overlap with peer UB2 arrival!
-    if (aiv_idx == 0u) {
-        rail_flush_one_peer<ws>(peer_ub);
-        rail_store_remote_cl_uncached(&rail_ctl<ws>(peer_ub)->ub_tp2_ag_ready, epoch);
-    }
-    if (aiv_idx < ag_rows) {
-        uint32_t slot = 0u;
-        for (uint32_t r = aiv_idx; r < ag_rows; r += kNumAIVs, ++slot) {
-            auto ub_norm = reinterpret_cast<__ubuf__ bfloat16_t*>(kNormAllOff + slot * kBf16RowBytes);
-            copy_ub_to_gm(rdesc.next_ag_out + static_cast<uint64_t>(tp_rank * ag_rows + r) * Spec::kHidden,
-                          ub_norm, 1, Spec::kHidden, Spec::kHidden * sizeof(bfloat16_t), kRailWriteThroughShare);
-        }
-    }
-    if (aiv_idx == 0u) {
-        rail_wait_pcie_ge(&ctl->ub_tp2_ag_ready.value, epoch, rdesc.my_domain);
-    }
-    asc_sync_pipe(PIPE_ALL);
-    asc_sync_inter_arrive(PIPE_MTE3, 14);
-    asc_sync_inter_wait(PIPE_S, 14);
     asc_sync_data_barrier(DSB_DDR);
 
-    // Phase 3: Adaptive multi-KB coalesced 56-AIV copy (`local_ag_inbox` -> `next_ag_out[peer_tp_rank ...]`)
+    // Phase 3: If peer was idle (`peer_skipped`), zero peer's slice locally; otherwise run adaptive multi-KB
+    //          coalesced 56-AIV copy (`local_ag_inbox` -> `next_ag_out[peer_tp_rank ...]`).
+    if (asc_load_dev(&ctl->local_tp2_peer_skipped.value) != 0ull) {
+        rail_zero_gm_bf16_rows<Spec>(
+            rdesc.next_ag_out + static_cast<uint64_t>(peer_tp_rank * ag_rows) * Spec::kHidden, ag_rows, aiv_idx);
+        asc_sync_data_barrier(DSB_DDR);
+        return;
+    }
+
     const uint32_t chunks_per_row = (ag_rows > kNumAICores)
         ? 1u
         : ((2u * ag_rows >= 16u) ? 2u : (Spec::kHidden / 1024u));

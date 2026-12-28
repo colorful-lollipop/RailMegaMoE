@@ -112,13 +112,20 @@ def verify_w4a4_256e_suite(rank: int, ub4_group, tp2_group, store, stream) -> di
             static_ag.copy_(ag_out)
             static_nres.copy_(nres_out)
 
-        act_dps = (8, 1, 4, 8) if B == 2 else (8,)
+        # Test full-active (8), partial-active idle DP (1, 4), asymmetric TP2 (TP0 active, TP1 all-padding idle: -1), and recovery (8)
+        act_dps = (8, 1, 4, -1, 8) if B == 2 else (8,)
         for act_dp in act_dps:
-            is_idle = (rank // 2) >= act_dp
+            if act_dp == -1:
+                is_idle = (rank // 2 >= 2) or ((rank & 1) == 1)
+            else:
+                is_idle = (rank // 2) >= act_dp
             if is_idle:
                 persistent_mask.zero_()
             else:
                 persistent_mask.fill_(1)
+            # Pre-poison outputs with NaN to ensure idle ranks deterministically write exact zeros
+            static_ag.fill_(float("nan"))
+            static_nres.fill_(float("nan"))
             graph.replay()
             stream.synchronize()
             dist.barrier()
@@ -133,14 +140,20 @@ def verify_w4a4_256e_suite(rank: int, ub4_group, tp2_group, store, stream) -> di
                     .item()
                 )
                 assert ulp <= 1, f"W4A4 B={B} rank={rank}: exit AG ULP={ulp} > 1"
-            if not is_idle:
-                peer_chk = torch.empty((4 * B, H), dtype=torch.bfloat16, device="npu")
-                dist.all_gather_into_tensor(peer_chk, static_ag, group=tp2_group)
-                stream.synchronize()
-                p_cpu = peer_chk.cpu()
-                assert torch.equal(p_cpu[: 2 * B].view(torch.uint16), p_cpu[2 * B :].view(torch.uint16)), (
-                    f"W4A4 B={B} act_dp={act_dp} rank={rank}: TP2 UB_MEM AG symmetry mismatch"
+            if is_idle:
+                assert torch.count_nonzero(static_nres.cpu().view(torch.uint16)).item() == 0, (
+                    f"W4A4 B={B} act_dp={act_dp} rank={rank}: idle rank next_res not zeroed"
                 )
+            assert torch.isfinite(static_ag.cpu()).all().item(), (
+                f"W4A4 B={B} act_dp={act_dp} rank={rank}: non-finite exit AG output"
+            )
+            peer_chk = torch.empty((4 * B, H), dtype=torch.bfloat16, device="npu")
+            dist.all_gather_into_tensor(peer_chk, static_ag, group=tp2_group)
+            stream.synchronize()
+            p_cpu = peer_chk.cpu()
+            assert torch.equal(p_cpu[: 2 * B].view(torch.uint16), p_cpu[2 * B :].view(torch.uint16)), (
+                f"W4A4 B={B} act_dp={act_dp} rank={rank}: TP2 UB_MEM AG symmetry mismatch"
+            )
         del graph
 
         # Timed 10-launch NPUGraph latency check for B in (2, 8, 16)

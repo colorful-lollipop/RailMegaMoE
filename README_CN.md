@@ -21,14 +21,14 @@
   - **双子块双面板异步流水（28 AIC + 56 AIV）**：将 `Panel 0` 的岛内归约、跨岛回传与加权合并（`t12_t13`）完全隐藏在 `FC2 Panel 1` 的 Cube 矩阵乘计算阴影之下
   - 可选出口 `0-ULP` `ResidualAdd` + **下一层 `input_layernorm` + 岛内 UB2 `TP2 AllGather`**
 - **低并发与高并发全档位协同极速优化（`C = 1 .. 64+`）**：
-  - **动态空闲 DP 全旁路（`skip_idle_local=True`）**：在 `FULL_DECODE_ONLY` `ACLGraph` 静态图重放中，当低并发（`C < DP_SIZE`）存在无真实请求的空闲 DP 卡（`active_mask == 0`）时，自动跳过本卡入口量化、`MegaGate`、`SharedExpert`、本地归并与出口 `TP2 AllGather`，同时保持在线代理计算活跃 DP 卡路由过来的专家任务。
+  - **零开销安全空闲 DP 与非对称 TP2 旁路（`skip_idle_local=True`）**：在 `FULL_DECODE_ONLY` `ACLGraph` 静态图重放中，当低并发（`C < DP_SIZE`）或非对称 TP2 分片（`TP0` 活跃、`TP1` 全 padding）出现 `active_mask == 0` 时，空闲卡自动跳过本卡入口量化、`MegaGate`、`SharedExpert`、本地归并与出口 `RMSNorm`，同时在设备侧核内确定性清零自身 `empty_like` 输出并通过 1-bit 编码单调 UB2 标签 `((epoch << 1) | local_skip)` 与 TP2 对端握手（活跃卡严格 **`0.00 µs`** 零开销，杜绝未初始化 `NaN` 与非对称 TP2 死锁）。
   - **寄存器打包自适应 `SIMT VF` 元数据与压缩回传**：16 核 `AIV0` 自适应 `dim3(32|128|256)` 单遍直写 `STG.NC` 元数据构建 + 通用寄存器 nibble 打包 `INT8-group64`（减少 `46.9%` 跨 PCIe 字节量）或无损 `BF16` 回传。
 - **原生兼容 `torch.compile` 与 `NPUGraph` / `ACLGraph`**：
   - 提供标准 `torch.ops.rail_megamoe.sublayer`、`torch.ops.rail_megamoe.sublayer_ag`、`torch.ops.rail_megamoe.sublayer_rs` 与 `RailMegaMoESublayer(nn.Module)`。
   - 图重放零 Host 同步、零动态显存分配，权重原位转换 `FRACTAL_NZ` 后可立即释放原始 GMM 权重显存（零双份显存开销）。
 - **零构建期 Patch 纯净头文件树 + 无 NPU C++20 逐比特并发仿真 CI**：
   - [`rail_megamoe/include/deep_gemm/`](rail_megamoe/include/deep_gemm/) 下仅 16 个纯净 C++20 设备侧头文件，在 CANN 9.2+ `bisheng` 下全量 17 种 `dav-3510` 内核变体 **`0 Error, 0 Warning`** 编译通过。
-  - 自包含 16 线程 C++20 并发与 `NPUGraph` 仿真器（[`tests/cpu_emu/`](tests/cpu_emu/)），无需任何 NPU 硬件或外部二进制文件即可在普通 CPU 机器上完成 `174` 个逐比特一致性用例（`4.96 亿+` BF16 元素，`0` 比特差异）门禁验证。
+  - 自包含 16 线程 C++20 并发与 `NPUGraph` 仿真器（[`tests/cpu_emu/`](tests/cpu_emu/)），无需任何 NPU 硬件或外部二进制文件即可在普通 CPU 机器上完成 `180` 个逐比特一致性用例（`5.13 亿+` BF16 元素，`0` 比特差异，含 NaN 投毒空闲输出清零与非对称 TP2 握手验证）门禁验证。
 
 ---
 
@@ -84,7 +84,7 @@ pip install --no-build-isolation -e .
 
 ## 快速上手
 
-完整 PyTorch / `NPUGraph` 调用示例见英文版 [Quickstart](README.md#quickstart-pytorch--npugraph)；面向生产级 `vllm-ascend`（`TP2 × DP8 × EP16`、保留 `o_proj` MC2 `ReduceScatter`、零双份权重显存释放、`execute_dummy_batch` 空闲 DP 掩码联动）的接入插件示例见 [`examples/vllm_ascend/`](examples/vllm_ascend/)。
+完整 PyTorch / `NPUGraph` 调用示例见英文版 [Quickstart](README.md#quickstart-pytorch--npugraph)；面向生产级 `vllm-ascend`（`TP2 × DP8 × EP16` 集成插件、端到端 `C=1..48` 纯 Decode 实测与 Amdahl 拆解、以及精度核验与 PD 分离排障指南）详见 [`examples/vllm_ascend/README.md`](examples/vllm_ascend/README.md)。
 
 ---
 
@@ -93,7 +93,7 @@ pip install --no-build-isolation -e .
 ### 1. 无卡 C++20 逐比特并发仿真 CI（及全量 17 种 ELF 零告警编译门禁）
 
 ```bash
-# 运行 16 线程 C++20 并发与 NPUGraph 逐比特仿真（174 个用例，无需 NPU）
+# 运行 16 线程 C++20 并发与 NPUGraph 逐比特仿真（180 个用例，无需 NPU）
 python3 tests/cpu_emu/run_cpu_ci.py
 
 # 若本地安装了 CANN 9.2+ 工具链，可同时验证全量 17 个 dav-3510 ELF 变体 0 Error / 0 Warning 编译：

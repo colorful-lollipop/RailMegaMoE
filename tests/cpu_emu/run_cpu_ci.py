@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Zero-NPU CI runner for RailMegaMoE:
-1. Compiles & executes the 16-thread C++20 bit-exact concurrency & NPUGraph emulator (`174` cases, `496M` BF16 elements).
+1. Compiles & executes the 16-thread C++20 bit-exact concurrency & NPUGraph emulator (`180` cases, `500M+` BF16 elements).
 2. Optionally compiles all 17 Ascend 950PR (`dav-3510`) device ELF variants via CANN 9.2+ `bisheng` + `ld.lld`
    directly from `rail_megamoe/include/` and asserts `0` errors AND `0` compiler warnings!
 """
@@ -185,7 +185,7 @@ static void __instantiate() {{
     }
 
 
-def run_cpu_emulator(frames_bin: str | None, out_report: Path | None) -> None:
+def run_cpu_emulator(frames_bin: str | None, out_report: Path | None) -> dict:
     cxx = shutil.which("g++-13") or shutil.which("g++") or shutil.which("c++")
     assert cxx is not None, "No C++20 compiler found"
     with tempfile.TemporaryDirectory(prefix="megamoe_emu_ci_") as tmp_s:
@@ -202,6 +202,7 @@ def run_cpu_emulator(frames_bin: str | None, out_report: Path | None) -> None:
         subprocess.run(cmd, check=True)
         rep = json.loads(rep_path.read_text(encoding="utf-8"))
         assert rep["all_passed"] is True and rep["multirank_end_to_end"]["total_bit_mismatches"] == 0
+        return rep
 
 
 def main() -> None:
@@ -227,8 +228,12 @@ def main() -> None:
 
     if not args.skip_emu:
         print("[CI 2/2] Building and running 16-thread C++20 bit-exact concurrency emulator...")
-        run_cpu_emulator(args.frames_bin, args.emu_report)
-        print("[CI 2/2] PASS: All 174 C++20 multirank concurrency & NPUGraph bit-exact suites passed!")
+        emu_rep = run_cpu_emulator(args.frames_bin, args.emu_report)
+        e2e = emu_rep["multirank_end_to_end"]
+        print(
+            f"[CI 2/2] PASS: All {e2e['total_cases']} C++20 multirank concurrency & NPUGraph bit-exact suites passed "
+            f"({e2e['total_bf16_output_elements_checked']:,} BF16 elements, {e2e['total_bit_mismatches']} mismatches)!"
+        )
 
 
 if __name__ == "__main__":

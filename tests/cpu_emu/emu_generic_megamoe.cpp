@@ -2939,7 +2939,8 @@ CaseResult verify_r20_w4a4_256e_tp2_rs_ag_sublayer_case(const std::string& name,
                                                     float next_rms_eps,
                                                     uint32_t rows,
                                                     uint32_t active_dp_groups,
-                                                    bool skip_idle_local = false) {
+                                                    bool skip_idle_local = false,
+                                                    bool asymmetric_tp2_idle = false) {
     auto t0 = std::chrono::steady_clock::now();
     const uint32_t n_cards = spec.num_cards(); // 16 = 8 DP x 2 TP
     const uint32_t ndom = spec.num_domains;    // 4
@@ -2959,22 +2960,26 @@ CaseResult verify_r20_w4a4_256e_tp2_rs_ag_sublayer_case(const std::string& name,
     std::vector<uint16_t> res_in(static_cast<size_t>(n_cards) * rows * H);
     {
         std::vector<uint8_t> dq, dsf;
-        generate_inputs_generic(spec, 2u * rows, 0x2026a570ULL + rows * 13u + active_dp_groups, 0.9f, full_attn_x, dq, dsf);
-        generate_inputs_generic(spec, rows, 0x2026a572ULL + rows * 17u + active_dp_groups, 0.8f, res_in, dq, dsf);
+        generate_inputs_generic(spec, 2u * rows, 0x2026a570ULL + rows * 13u + active_dp_groups + (asymmetric_tp2_idle ? 97u : 0u), 0.9f, full_attn_x, dq, dsf);
+        generate_inputs_generic(spec, rows, 0x2026a572ULL + rows * 17u + active_dp_groups + (asymmetric_tp2_idle ? 97u : 0u), 0.8f, res_in, dq, dsf);
     }
 
-    // Per-DP local SP rows: test uneven DP (`dp == 0` has `rows`, `dp == 1` has `max(1, rows/2)`, `dp >= active_dp_groups` idle!)
+    // Per-DP local SP rows & per-rank idle flags:
+    //   - Symmetric mode (`!asymmetric_tp2_idle`): both TP ranks in DP `>= active_dp_groups` are idle.
+    //   - Asymmetric TP2 mode (`asymmetric_tp2_idle`): on active DPs, TP0 is active while TP1 is all-padding idle!
     std::array<uint32_t, 8> dp_local_rows{};
-    std::array<bool, 8> dp_is_idle{};
+    std::array<bool, 16> rank_is_idle{};
     for (uint32_t dp = 0; dp < 8; ++dp) {
-        dp_is_idle[dp] = (dp >= active_dp_groups);
         dp_local_rows[dp] = (dp == 1u && rows >= 4u) ? (rows / 2u) : rows;
+        const bool dp_idle = (dp >= active_dp_groups);
+        rank_is_idle[2u * dp + 0u] = dp_idle;
+        rank_is_idle[2u * dp + 1u] = dp_idle || asymmetric_tp2_idle;
     }
 
     // 1. Independent Multi-Stage Reference:
     //    Stage 0: HCCL TP2 ReduceScatter (`bf16(tp0_slice + tp1_slice)`)
-    //    Stage 1: AddRMSNorm (`res_mid = bf16(x_rs + res_in)`) + MegaGate (skipped on idle DP!) + Shared + Routed + Exit Add (`next_res = bf16(moe + res_mid)`)
-    //    Stage 2: Next-layer `input_layernorm(next_res)` + HCCL TP2 AllGather (`[2 * local_rows, H]`)
+    //    Stage 1: AddRMSNorm (`res_mid = bf16(x_rs + res_in)`) + MegaGate (skipped on idle rank!) + Shared + Routed + Exit Add (`next_res = bf16(moe + res_mid)`)
+    //    Stage 2: Next-layer `input_layernorm(next_res)` + HCCL TP2 AllGather (`[2 * local_rows, H]`, zeroing skipped slices)
     std::vector<uint16_t> ref_res_mid(static_cast<size_t>(n_cards) * rows * H, 0);
     std::vector<uint16_t> ref_next_res(static_cast<size_t>(n_cards) * rows * H, 0);
     std::vector<uint16_t> ref_next_ag(static_cast<size_t>(n_cards) * (2u * rows) * H, 0);
@@ -2985,7 +2990,9 @@ CaseResult verify_r20_w4a4_256e_tp2_rs_ag_sublayer_case(const std::string& name,
         const uint32_t tp = rank & 1u;
         const uint32_t peer_rank = rank ^ 1u;
         const uint32_t l_rows = dp_local_rows[dp];
-        const bool idle = dp_is_idle[dp];
+        const bool idle = rank_is_idle[rank];
+        if (skip_idle_local && idle)
+            continue;
 
         std::vector<uint16_t> x_rs_row(H), norm_bf16(H), shared_bf16(H);
         std::vector<uint8_t> q_routed(act_bytes), sf_routed(sf_bytes), q_sh8(H), sf_sh8(H / 32);
@@ -3052,13 +3059,13 @@ CaseResult verify_r20_w4a4_256e_tp2_rs_ag_sublayer_case(const std::string& name,
     }
     // Reference Stage 2: Full-Row 0-ULP `vf_fused_rmsnorm_only_row` (`ref_next_ag`, 0-ULP bit-exact to Round-21B kernel!)
     for (uint32_t dp = 0; dp < 8; ++dp) {
-        if (skip_idle_local && dp_is_idle[dp])
-            continue;
         const uint32_t l_rows = dp_local_rows[dp];
         std::vector<uint16_t> gathered(static_cast<size_t>(2u * l_rows) * H, 0);
         std::vector<uint8_t> dummy_q(act_bytes), dummy_sf(sf_bytes);
         for (uint32_t tp = 0; tp < 2; ++tp) {
             uint32_t rank = 2u * dp + tp;
+            if (skip_idle_local && rank_is_idle[rank])
+                continue;
             for (uint32_t r = 0; r < l_rows; ++r) {
                 const uint16_t* nres = ref_next_res.data() + (static_cast<size_t>(rank) * rows + r) * H;
                 fused_rmsnorm_and_mx_row_sim(
@@ -3075,13 +3082,20 @@ CaseResult verify_r20_w4a4_256e_tp2_rs_ag_sublayer_case(const std::string& name,
         }
     }
 
-    // 2. Concurrent 16-Thread Single-Kernel Round-20 Emulation (Fused UB2 TP2 RS + Idle-DP Mask + Fused Exit Norm & UB2 TP2 AG!)
-    std::vector<uint16_t> sim_res_mid(static_cast<size_t>(n_cards) * rows * H, 0);
-    std::vector<uint16_t> sim_next_res(static_cast<size_t>(n_cards) * rows * H, 0);
-    std::vector<uint16_t> sim_next_ag(static_cast<size_t>(n_cards) * (2u * rows) * H, 0);
+    // 2. Concurrent 16-Thread Single-Kernel Round-20/21B Emulation
+    //    Pre-poison all output buffers with BF16 quiet NaN (`0x7FC0`) to emulate `torch.empty_like(...)` dirty HBM!
+    constexpr uint16_t kBf16QuietNaN = 0x7FC0u;
+    std::vector<uint16_t> sim_res_mid(static_cast<size_t>(n_cards) * rows * H, kBf16QuietNaN);
+    std::vector<uint16_t> sim_next_res(static_cast<size_t>(n_cards) * rows * H, kBf16QuietNaN);
+    std::vector<uint16_t> sim_next_ag(static_cast<size_t>(n_cards) * (2u * rows) * H, kBf16QuietNaN);
 
-    auto spin_wait = [&](const std::atomic<uint64_t>& cell, uint64_t target) {
-        while (cell.load(std::memory_order_acquire) < target) std::this_thread::yield();
+    auto spin_wait = [&](const std::atomic<uint64_t>& cell, uint64_t target) -> uint64_t {
+        uint64_t v = cell.load(std::memory_order_acquire);
+        while (v < target) {
+            std::this_thread::yield();
+            v = cell.load(std::memory_order_acquire);
+        }
+        return v;
     };
 
     std::vector<std::thread> workers;
@@ -3096,7 +3110,7 @@ CaseResult verify_r20_w4a4_256e_tp2_rs_ag_sublayer_case(const std::string& name,
             const uint32_t peer_tp = 1u - tp;
             const uint32_t peer_ub_lane = my_lane ^ 1u;
             const uint32_t l_rows = dp_local_rows[dp];
-            const bool idle = dp_is_idle[dp];
+            const bool idle = rank_is_idle[rank];
             const bool local_skip = skip_idle_local && idle;
             auto* me = cluster[rank].get();
 
@@ -3116,15 +3130,16 @@ CaseResult verify_r20_w4a4_256e_tp2_rs_ag_sublayer_case(const std::string& name,
             std::vector<uint32_t> local_hit_dom(rows, 0);
             std::array<uint64_t, 4> bm_lo{0, 0, 0, 0}, bm_hi{0, 0, 0, 0};
 
-            if (!local_skip) {
-                // Step A: In-Kernel Intra-UB2 TP2 ReduceScatter Exchange (`rail_tp2_entry_rs_exchange`)
-                if (l_rows > 0u) {
-                    const uint16_t* peer_half = full_attn_x.data() + (static_cast<size_t>(rank) * (2u * rows) + peer_tp * l_rows) * H;
-                    std::memcpy(ub_peers[peer_ub_lane]->tp2_rs_slot(epoch), peer_half, static_cast<size_t>(l_rows) * H * sizeof(uint16_t));
-                    ub_peers[peer_ub_lane]->ub_tp2_rs_ready.value.store(epoch, std::memory_order_release);
-                    spin_wait(me->ub_tp2_rs_ready.value, epoch);
-                }
+            // Step A: In-Kernel Intra-UB2 TP2 ReduceScatter Exchange (`rail_tp2_entry_rs_exchange`)
+            // Always completed even when `local_skip == true` so asymmetric `(TP0 active, TP1 idle)` pairs never deadlock!
+            if (l_rows > 0u) {
+                const uint16_t* peer_half = full_attn_x.data() + (static_cast<size_t>(rank) * (2u * rows) + peer_tp * l_rows) * H;
+                std::memcpy(ub_peers[peer_ub_lane]->tp2_rs_slot(epoch), peer_half, static_cast<size_t>(l_rows) * H * sizeof(uint16_t));
+                ub_peers[peer_ub_lane]->ub_tp2_rs_ready.value.store(epoch, std::memory_order_release);
+                spin_wait(me->ub_tp2_rs_ready.value, epoch);
+            }
 
+            if (!local_skip) {
                 // Step B: Fused Sum (`bf16(my_half + peer_half)`) + AddRMSNorm + Dual MXFP4/MXFP8 + SharedExpert
                 std::vector<uint16_t> x_rs_ub(H);
                 std::vector<uint8_t> sh_fp8_act(static_cast<size_t>(rows) * H), sh_fp8_sf(static_cast<size_t>(rows) * (H / 32));
@@ -3324,28 +3339,44 @@ CaseResult verify_r20_w4a4_256e_tp2_rs_ag_sublayer_case(const std::string& name,
             }
 
             // Step E: Round-21B Coalesced 12 KiB Full-Row Remote-First Overlapped Exit `RMSNorm` + Intra-UB2 TP2 `AllGather`
-            if (!local_skip && l_rows > 0u) {
+            //         with monotonic 1-bit skip-encoded tag `((epoch << 1) | local_skip)` & zero-overhead idle output zeroing!
+            if (l_rows > 0u) {
                 uint16_t* ag_out_base = sim_next_ag.data() + static_cast<size_t>(rank) * (2u * rows) * H;
-                uint16_t* remote_ag_dst = ub_peers[peer_ub_lane]->tp2_ag_slot(epoch);
-                std::vector<uint16_t> ub_my_norm(static_cast<size_t>(l_rows) * H);
-                std::vector<uint8_t> dummy_q(act_bytes), dummy_sf(sf_bytes);
-                for (uint32_t r = 0; r < l_rows; ++r) {
-                    const uint16_t* nres = sim_next_res.data() + (rank_row_base + r) * H;
-                    fused_rmsnorm_and_mx_row_sim(
-                        nres, nullptr, next_rms_gamma.data(), nullptr,
-                        ub_my_norm.data() + static_cast<size_t>(r) * H,
-                        dummy_q.data(), dummy_sf.data(), nullptr, nullptr,
-                        H, next_rms_eps, spec.quant_mode, false, false);
-                    std::memcpy(remote_ag_dst + static_cast<size_t>(r) * H, ub_my_norm.data() + static_cast<size_t>(r) * H, H * sizeof(uint16_t));
+                const uint64_t ag_epoch_base = epoch << 1u;
+                const uint64_t my_ag_tag = ag_epoch_base | (local_skip ? 1ull : 0ull);
+
+                if (local_skip) {
+                    ub_peers[peer_ub_lane]->ub_tp2_ag_ready.value.store(my_ag_tag, std::memory_order_release);
+                    std::memset(sim_res_mid.data() + rank_row_base * H, 0, static_cast<size_t>(rows) * H * sizeof(uint16_t));
+                    std::memset(sim_next_res.data() + rank_row_base * H, 0, static_cast<size_t>(rows) * H * sizeof(uint16_t));
+                    std::memset(ag_out_base + static_cast<size_t>(tp * l_rows) * H, 0, static_cast<size_t>(l_rows) * H * sizeof(uint16_t));
+                } else {
+                    uint16_t* remote_ag_dst = ub_peers[peer_ub_lane]->tp2_ag_slot(epoch);
+                    std::vector<uint16_t> ub_my_norm(static_cast<size_t>(l_rows) * H);
+                    std::vector<uint8_t> dummy_q(act_bytes), dummy_sf(sf_bytes);
+                    for (uint32_t r = 0; r < l_rows; ++r) {
+                        const uint16_t* nres = sim_next_res.data() + (rank_row_base + r) * H;
+                        fused_rmsnorm_and_mx_row_sim(
+                            nres, nullptr, next_rms_gamma.data(), nullptr,
+                            ub_my_norm.data() + static_cast<size_t>(r) * H,
+                            dummy_q.data(), dummy_sf.data(), nullptr, nullptr,
+                            H, next_rms_eps, spec.quant_mode, false, false);
+                        std::memcpy(remote_ag_dst + static_cast<size_t>(r) * H, ub_my_norm.data() + static_cast<size_t>(r) * H, H * sizeof(uint16_t));
+                    }
+                    ub_peers[peer_ub_lane]->ub_tp2_ag_ready.value.store(my_ag_tag, std::memory_order_release);
+                    std::memcpy(ag_out_base + static_cast<size_t>(tp * l_rows) * H,
+                                ub_my_norm.data(),
+                                static_cast<size_t>(l_rows) * H * sizeof(uint16_t));
                 }
-                ub_peers[peer_ub_lane]->ub_tp2_ag_ready.value.store(epoch, std::memory_order_release);
-                std::memcpy(ag_out_base + static_cast<size_t>(tp * l_rows) * H,
-                            ub_my_norm.data(),
-                            static_cast<size_t>(l_rows) * H * sizeof(uint16_t));
-                spin_wait(me->ub_tp2_ag_ready.value, epoch);
-                std::memcpy(ag_out_base + static_cast<size_t>(peer_tp * l_rows) * H,
-                            me->tp2_ag_slot(epoch),
-                            static_cast<size_t>(l_rows) * H * sizeof(uint16_t));
+
+                const uint64_t peer_tag = spin_wait(me->ub_tp2_ag_ready.value, ag_epoch_base);
+                if ((peer_tag & 1ull) != 0ull) {
+                    std::memset(ag_out_base + static_cast<size_t>(peer_tp * l_rows) * H, 0, static_cast<size_t>(l_rows) * H * sizeof(uint16_t));
+                } else {
+                    std::memcpy(ag_out_base + static_cast<size_t>(peer_tp * l_rows) * H,
+                                me->tp2_ag_slot(epoch),
+                                static_cast<size_t>(l_rows) * H * sizeof(uint16_t));
+                }
             }
 
             for (auto& vec : me->recv_token_meta) vec.clear();
@@ -3358,16 +3389,18 @@ CaseResult verify_r20_w4a4_256e_tp2_rs_ag_sublayer_case(const std::string& name,
     uint64_t checked = 0, mismatches = 0;
     for (uint32_t rank = 0; rank < n_cards; ++rank) {
         const uint32_t dp = rank / 2u;
-        if (skip_idle_local && dp_is_idle[dp])
-            continue;
         const uint32_t l_rows = dp_local_rows[dp];
-        for (uint32_t r = 0; r < l_rows; ++r) {
+        const bool local_skip = skip_idle_local && rank_is_idle[rank];
+        const uint32_t check_rows = local_skip ? rows : l_rows;
+        for (uint32_t r = 0; r < check_rows; ++r) {
             const size_t base = (static_cast<size_t>(rank) * rows + r) * H;
             for (uint32_t c = 0; c < H; ++c) {
                 ++checked;
-                if (ref_res_mid[base + c] != sim_res_mid[base + c]) ++mismatches;
+                const uint16_t exp_mid = local_skip ? uint16_t{0} : ref_res_mid[base + c];
+                const uint16_t exp_nres = local_skip ? uint16_t{0} : ref_next_res[base + c];
+                if (exp_mid != sim_res_mid[base + c]) ++mismatches;
                 ++checked;
-                if (ref_next_res[base + c] != sim_next_res[base + c]) ++mismatches;
+                if (exp_nres != sim_next_res[base + c]) ++mismatches;
             }
         }
         const size_t ag_base = static_cast<size_t>(rank) * (2u * rows) * H;
@@ -3375,7 +3408,7 @@ CaseResult verify_r20_w4a4_256e_tp2_rs_ag_sublayer_case(const std::string& name,
         for (size_t i = 0; i < static_cast<size_t>(2u * l_rows) * H; ++i) {
             ++checked;
             if (ref_next_ag[ag_base + i] != sim_next_ag[ag_base + i]) ++mismatches;
-            // Verify 0-bit-error TP0 == TP1 AllGather symmetry AND 0-ULP bit-exactness!
+            // Verify 0-bit-error TP0 == TP1 AllGather symmetry (including asymmetric TP0-active / TP1-idle & full-idle DPs!)
             if (sim_next_ag[ag_base + i] != sim_next_ag[peer_ag_base + i]) ++mismatches;
         }
     }
@@ -3825,6 +3858,23 @@ int main(int argc, char** argv) {
             assert(rg.bf16_bit_mismatches == 0);
             total_bf16_checked += rg.bf16_elements_checked;
             case_results.push_back(rg);
+        }
+
+        // 8E. Asymmetric TP2 (`TP0 active`, `TP1 all-padding local_skip=true`) + NaN-Poisoned Dirty-HBM Zero-Write Verification
+        //     across 6 multi-epoch transitions (verifying 4-slot ring wrap, zero UB2 deadlock, zero NaN, and 0-bit TP0 == TP1 AG symmetry!)
+        const std::array<std::pair<uint32_t, uint32_t>, 6> asym_epochs{{
+            {2u, 1u}, {4u, 2u}, {8u, 4u}, {16u, 8u}, {2u, 1u}, {8u, 8u}
+        }};
+        for (size_t ep = 0; ep < asym_epochs.size(); ++ep) {
+            auto [B, act_dp] = asym_epochs[ep];
+            std::ostringstream nm;
+            nm << "r21_sublayer_w4a4_256e_AsymmetricTP2_IdleTP1_NaNZero_ep" << (ep + 1) << "_actDP" << act_dp << "_B" << B;
+            auto ra = verify_r20_w4a4_256e_tp2_rs_ag_sublayer_case(
+                nm.str(), glm_tp2_spec, cl_glm_tp2, w_glm_tp2, p_glm_tp2, next_gamma, 1e-5f, B, act_dp,
+                /*skip_idle_local=*/true, /*asymmetric_tp2_idle=*/true);
+            assert(ra.bf16_bit_mismatches == 0);
+            total_bf16_checked += ra.bf16_elements_checked;
+            case_results.push_back(ra);
         }
     }
 

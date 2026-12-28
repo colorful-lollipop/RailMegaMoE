@@ -21,14 +21,14 @@ Inspired by [DeepGEMM](https://github.com/deepseek-ai/DeepGEMM), [DeepEP](https:
   - Asymmetric **Dual-Subblock 2-Panel Tile Pipeline** (`28 AIC + 56 AIV`) overlapping `Panel 0` cross-PCIe return & merge with `Panel 1` `FC2` Cube GEMM
   - Optional Exit `0-ULP` `ResidualAdd` + **Next-Layer `input_layernorm` + Intra-UB2 `TP2 AllGather`**
 - **Low- & High-Concurrency Co-Optimization (`C = 1 .. 64+`)**:
-  - **Dynamic Idle-DP Full Bypass (`skip_idle_local=True`)**: Inside a captured `FULL_DECODE_ONLY` `ACLGraph`, idle DP ranks (`active_mask == 0` when `C < DP_SIZE`) automatically bypass entry norm/quant, `MegaGate`, `SharedExpert`, local merge, and exit `TP2 AllGather` while remaining online to compute routed proxy tasks for active peers.
+  - **Zero-Overhead Safe Idle-DP & Asymmetric-TP2 Bypass (`skip_idle_local=True`)**: Inside a captured `FULL_DECODE_ONLY` `ACLGraph`, idle ranks (`active_mask == 0` when `C < DP_SIZE` or on all-padding TP2 halves) bypass entry norm/quant, `MegaGate`, `SharedExpert`, local merge, and exit `RMSNorm`, while deterministically zeroing their own `empty_like` outputs in-kernel and exchanging a 1-bit skip-encoded UB2 tag `((epoch << 1) | local_skip)` (`0.00 µs` overhead on busy ranks, zero NaN leakage, zero asymmetric-TP2 deadlock).
   - **Register-Packed Adaptive `SIMT VF` Metadata & Return**: 16-core `AIV0` adaptive `dim3(32|128|256)` single-pass direct-`STG.NC` metadata builder + GPR nibble-packed `INT8-group64` (`-46.9%` PCIe payload) or lossless `BF16` wire return.
 - **100% `torch.compile` & `NPUGraph` / `ACLGraph` Ready**:
   - Exposes `torch.ops.rail_megamoe.sublayer`, `torch.ops.rail_megamoe.sublayer_ag`, `torch.ops.rail_megamoe.sublayer_rs`, and `RailMegaMoESublayer(nn.Module)`.
   - Zero host-device synchronization, zero workspace reallocation during graph replay, and zero duplicate GMM weight HBM footprint.
 - **Zero-Patch Header-Only JIT + Zero-NPU C++20 Bit-Exact CI**:
   - Pure 16-header C++20 device tree under [`rail_megamoe/include/deep_gemm/`](rail_megamoe/include/deep_gemm/) compiling all 17 `dav-3510` ELF variants with **`0` errors and `0` warnings** on CANN 9.2+.
-  - Self-contained 16-thread C++20 concurrency & `NPUGraph` emulator ([`tests/cpu_emu/`](tests/cpu_emu/)) verifying `174` bit-exact test cases (`496M+` BF16 elements, `0` bit mismatches) on any x86_64/ARM64 Linux machine without an NPU.
+  - Self-contained 16-thread C++20 concurrency & `NPUGraph` emulator ([`tests/cpu_emu/`](tests/cpu_emu/)) verifying `180` bit-exact test cases (`513M+` BF16 elements, `0` bit mismatches — including NaN-poisoned idle-rank zeroing & asymmetric TP2 pairs) on any x86_64/ARM64 Linux machine without an NPU.
 
 ---
 
@@ -183,7 +183,7 @@ sublayer = rmm.RailMegaMoESublayer(
 next_full_ag_hidden, next_residual = sublayer(hidden_shard_bf16, residual_shard_bf16)
 ```
 
-For production `vllm-ascend` integration (`TP2 × DP8 × EP16` with `o_proj` MC2 `ReduceScatter` preservation, zero-duplicate-HBM weight disposal, and `execute_dummy_batch` idle-DP mask toggling), see [`examples/vllm_ascend/`](examples/vllm_ascend/).
+For production `vllm-ascend` integration (`TP2 × DP8 × EP16`, zero-duplicate-HBM weight disposal, end-to-end pure-decode `C=1..48` benchmark & Amdahl breakdown, plus accuracy audit & disaggregated PD KV-push troubleshooting), see [`examples/vllm_ascend/README.md`](examples/vllm_ascend/README.md).
 
 ---
 
@@ -192,7 +192,7 @@ For production `vllm-ascend` integration (`TP2 × DP8 × EP16` with `o_proj` MC2
 ### 1. Zero-NPU C++20 Bit-Exact Concurrency CI (+ Optional 17-ELF `0`-Warning `bisheng` Check)
 
 ```bash
-# Run the 16-thread C++20 bit-exact concurrency & NPUGraph emulator (174 cases, 0 NPU required)
+# Run the 16-thread C++20 bit-exact concurrency & NPUGraph emulator (180 cases, 0 NPU required)
 python3 tests/cpu_emu/run_cpu_ci.py
 
 # With local CANN 9.2+ toolkit installed, also verify all 17 dav-3510 ELF variants compile with 0 warnings:
