@@ -415,9 +415,92 @@ def pack_w8a8_shared_weights(
     return (w1_nz, s1_k), (w2_nz, s2_k)
 
 
+def pack_w8a8_routed_weights(
+    w13_fp8: torch.Tensor,
+    w13_sf: torch.Tensor,
+    w2_fp8: torch.Tensor,
+    w2_sf: torch.Tensor,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+    """Pack routed (or homogeneous shared) W8A8 MXFP8 weights + UE8M0 scales into
+    Ascend 950PR direct GM->L1B FRACTAL_NZ + K-major int16 SF layout."""
+    is_shared = w13_fp8.dim() == 2
+    if is_shared:
+        w13_fp8 = w13_fp8.unsqueeze(0)
+        w13_sf = w13_sf.unsqueeze(0)
+        w2_fp8 = w2_fp8.unsqueeze(0)
+        w2_sf = w2_sf.unsqueeze(0)
+
+    w13_u8 = w13_fp8.contiguous().view(torch.uint8)
+    w2_u8 = w2_fp8.contiguous().view(torch.uint8)
+    e_loc, two_i, h_dim = w13_u8.shape
+    i_dim = two_i // 2
+    assert two_i == 2 * i_dim and i_dim % 128 == 0 and h_dim % 256 == 0, (
+        f"Unexpected W8A8 w13 shape {tuple(w13_u8.shape)}"
+    )
+    assert w2_u8.shape == (e_loc, h_dim, i_dim), (
+        f"Unexpected W8A8 w2 shape {tuple(w2_u8.shape)} for ({e_loc}, {h_dim}, {i_dim})"
+    )
+
+    def _expand_batch_scale_u8(s: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
+        if s.dtype == torch.float32:
+            su = ((s.contiguous().view(torch.int32) >> 23) & 0xFF).to(torch.uint8).contiguous()
+        else:
+            su = s.contiguous().view(torch.uint8)
+        if su.dim() == 4 and su.shape == (e_loc, rows, cols // 64, 2):
+            return su.reshape(e_loc, rows, cols // 32).contiguous()
+        if su.shape == (e_loc, rows, cols // 32):
+            return su
+        if su.shape == (e_loc, rows // 32, cols // 32):
+            return su.repeat_interleave(32, dim=1).contiguous()
+        raise ValueError(f"Unexpected routed FP8 scale shape {tuple(su.shape)} for ({e_loc}, {rows}, {cols})")
+
+    s13_u8 = _expand_batch_scale_u8(w13_sf, two_i, h_dim)
+    s2_u8 = _expand_batch_scale_u8(w2_sf, h_dim, i_dim)
+
+    num_n1 = i_dim // 128
+    num_n2 = h_dim // 256
+    fp8_dtype = getattr(torch, "float8_e4m3fn", torch.uint8)
+
+    q1 = torch.stack((w13_u8[:, :i_dim, :], w13_u8[:, i_dim:, :]), dim=1)
+    w1_nz = (
+        q1.reshape(e_loc, 2, num_n1, 128, h_dim // 32, 32)
+        .permute(0, 2, 4, 1, 3, 5)
+        .contiguous()
+        .view(fp8_dtype)
+    )
+    s1 = torch.stack((s13_u8[:, :i_dim, :], s13_u8[:, i_dim:, :]), dim=1)
+    s1_k = (
+        s1.reshape(e_loc, 2, num_n1, 128, h_dim // 64, 2)
+        .contiguous()
+        .view(torch.int16)
+        .squeeze(-1)
+        .permute(0, 2, 4, 1, 3)
+        .contiguous()
+    )
+
+    w2_nz = (
+        w2_u8.reshape(e_loc, num_n2, 256, i_dim // 32, 32)
+        .permute(0, 1, 3, 2, 4)
+        .contiguous()
+        .view(fp8_dtype)
+    )
+    s2_k = (
+        s2_u8.reshape(e_loc, num_n2, 256, i_dim // 64, 2)
+        .contiguous()
+        .view(torch.int16)
+        .squeeze(-1)
+        .permute(0, 1, 3, 2)
+        .contiguous()
+    )
+
+    if is_shared:
+        return (w1_nz.squeeze(0), s1_k.squeeze(0)), (w2_nz.squeeze(0), s2_k.squeeze(0))
+    return (w1_nz, s1_k), (w2_nz, s2_k)
+
+
 class RailAsync2LevelBuffer:
     """Single-kernel 2-level non-UB_MEM MegaMoE + Full Sublayer Fusion execution buffer
-    (`EP4 / EP8 / EP16`, `W4A8` & `W4A4` + mixed `W8A8` shared, 100% `NPUGraph / ACLGraph` capturable)."""
+    (`EP4 / EP8 / EP16`, `W4A8` / `W4A4` / `W8A8` + mixed `W8A8` shared, 100% `NPUGraph / ACLGraph` capturable)."""
 
     SCORING_MODES = {
         "softmax": 0,
@@ -462,7 +545,7 @@ class RailAsync2LevelBuffer:
         call, integer, key_for, ptr, ref = _get_acl_ipc()
 
         assert ep_size in (4, 8, 16), f"Unsupported ep_size={ep_size}; expected 4, 8, or 16"
-        assert quant_mode in ("w4a8_mxfp", "w4a4_mxfp4"), f"Unsupported quant_mode={quant_mode}"
+        assert quant_mode in ("w4a8_mxfp", "w4a4_mxfp4", "w8a8_mxfp8"), f"Unsupported quant_mode={quant_mode}"
         assert return_mode in ("int8_group64", "bf16_exact"), f"Unsupported return_mode={return_mode}"
         assert 1 <= max_rows <= 128, f"max_rows={max_rows} must be in [1..128]"
         assert hidden % 512 == 0 and intermediate_hidden % 128 == 0
@@ -490,6 +573,7 @@ class RailAsync2LevelBuffer:
         self.num_shared_experts = num_shared_experts
 
         is_fp4 = quant_mode == "w4a4_mxfp4"
+        is_w8a8 = quant_mode == "w8a8_mxfp8"
         is_ret_bf16 = return_mode == "bf16_exact"
         panel_cols = hidden // 2
         wire_half_bytes = (panel_cols * 2) if is_ret_bf16 else (panel_cols + (panel_cols // 64) * 4)
@@ -503,7 +587,7 @@ class RailAsync2LevelBuffer:
         )
         gate_stride_elems = _aligned(self.logical_experts, 64)
 
-        native_dtype_tag = "fp4xfp4" if is_fp4 else "fp8xfp4"
+        native_dtype_tag = "fp4xfp4" if is_fp4 else ("fp8xfp8" if is_w8a8 else "fp8xfp4")
         ws_bytes, _ = native_api.get_symm_buffer_size_for_mega_moe(
             4,
             self.domain_experts,
@@ -727,6 +811,40 @@ class RailAsync2LevelBuffer:
             hidden=6144,
             intermediate_hidden=2048,
             quant_mode="w4a4_mxfp4",
+            return_mode=return_mode,
+            activation_clamp=3.402823466e38,
+            num_shared_experts=num_shared_experts,
+            slots_per_card=slots_per_card,
+            shared_pool=shared_pool,
+        )
+
+    @classmethod
+    def for_w8a8_256e_top8(
+        cls,
+        rank_or_native: Any,
+        max_rows_or_rank: int,
+        ub4_group_or_max_rows: Any,
+        store_or_ub4_group: Any,
+        store: dist.Store | None = None,
+        *,
+        ep_size: int = 16,
+        return_mode: str = "int8_group64",
+        num_shared_experts: int = 0,
+        slots_per_card: int | None = None,
+        shared_pool: SharedRailWorkspace | None = None,
+    ) -> "RailAsync2LevelBuffer":
+        return cls(
+            rank_or_native,
+            max_rows_or_rank,
+            ub4_group_or_max_rows,
+            store_or_ub4_group,
+            store,
+            ep_size=ep_size,
+            logical_experts=16 * ep_size,
+            topk=8,
+            hidden=6144,
+            intermediate_hidden=2048,
+            quant_mode="w8a8_mxfp8",
             return_mode=return_mode,
             activation_clamp=3.402823466e38,
             num_shared_experts=num_shared_experts,

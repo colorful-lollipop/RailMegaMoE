@@ -144,7 +144,7 @@ static std::tuple<uint64_t, py::object> get_symm_buffer_size_for_mega_moe(
     const std::string& mma_type,
     const std::string& activation,
     uint32_t num_shared_experts = 0) {
-    DJ_HOST_ASSERT((mma_type == "fp8xfp4" or mma_type == "fp4xfp4") and activation == "swiglu");
+    DJ_HOST_ASSERT((mma_type == "fp8xfp4" or mma_type == "fp4xfp4" or mma_type == "fp8xfp8") and activation == "swiglu");
     const bool pack_act_fp4 = (mma_type == "fp4xfp4");
     const auto ws = make_workspace(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
@@ -167,7 +167,7 @@ static layout::LinearWeights check_weights_generic(
     uint32_t num_n_blocks,
     uint32_t num_k,
     uint32_t num_experts_per_rank,
-    bool is_w4a4) {
+    bool routed_is_fp8) {
     const auto& [weights, weights_sf] = weights_tuple;
     const bool is_shared = (num_experts_per_rank == 0);
     const uint64_t batch_experts = is_shared ? 1ull : static_cast<uint64_t>(num_experts_per_rank);
@@ -178,13 +178,19 @@ static layout::LinearWeights check_weights_generic(
     DJ_HOST_ASSERT(weights.is_contiguous() and weights.device().type() == c10::DeviceType::PrivateUse1);
     DJ_HOST_ASSERT(weights_sf.is_contiguous() and weights_sf.device().type() == c10::DeviceType::PrivateUse1);
     if (is_shared) {
-        const uint64_t primary = is_w4a4 ? expected_w_fp4 : expected_w_fp8;
-        DJ_HOST_ASSERT(weights.nbytes() == primary or weights.nbytes() == expected_w_fp8,
-                       "shared weight byte mismatch: got {} expected {} (or {} for FP8)",
-                       weights.nbytes(), primary, expected_w_fp8);
+        if (routed_is_fp8) {
+            DJ_HOST_ASSERT(weights.nbytes() == expected_w_fp8,
+                           "shared FP8 weight byte mismatch: got {} expected {}",
+                           weights.nbytes(), expected_w_fp8);
+        } else {
+            DJ_HOST_ASSERT(weights.nbytes() == expected_w_fp4 or weights.nbytes() == expected_w_fp8,
+                           "shared weight byte mismatch: got {} expected {} (or {} for FP8)",
+                           weights.nbytes(), expected_w_fp4, expected_w_fp8);
+        }
     } else {
-        DJ_HOST_ASSERT(weights.nbytes() == expected_w_fp4,
-                       "routed weight byte mismatch: got {} expected {}", weights.nbytes(), expected_w_fp4);
+        const uint64_t expected_routed = routed_is_fp8 ? expected_w_fp8 : expected_w_fp4;
+        DJ_HOST_ASSERT(weights.nbytes() == expected_routed,
+                       "routed weight byte mismatch: got {} expected {}", weights.nbytes(), expected_routed);
     }
     DJ_HOST_ASSERT(weights_sf.scalar_type() == torch::kInt16 and
                    static_cast<uint64_t>(weights_sf.numel()) == expected_sf_elems,
@@ -207,8 +213,9 @@ static std::string make_generic_2level_code(
     const std::string& return_mode,
     bool fast_math,
     int logical_gate_experts = 0) {
-    const bool is_w4a4 = (quant_mode == "w4a4_mxfp4");
-    const std::string quant_enum = is_w4a4 ? "kW4A4MXFP4" : "kW4A8MXFP";
+    const std::string quant_enum = (quant_mode == "w4a4_mxfp4")
+        ? "kW4A4MXFP4"
+        : ((quant_mode == "w8a8_mxfp8") ? "kW8A8MXFP8" : "kW4A8MXFP");
     const std::string ret_enum = (return_mode == "bf16_exact") ? "kBf16Exact" : "kInt8Group64";
     const char* prof_env = std::getenv("MEGAMOE_PROFILE_CYCLES");
     const int prof_cycles = (prof_env != nullptr and std::string(prof_env) == "1") ? 1 : 0;
@@ -260,7 +267,7 @@ static void precompile_2level_mega_moe(
     bool fast_math,
     int logical_gate_experts = 0) {
     DJ_HOST_ASSERT(num_domains == 1 or num_domains == 2 or num_domains == 4);
-    DJ_HOST_ASSERT(quant_mode == "w4a8_mxfp" or quant_mode == "w4a4_mxfp4");
+    DJ_HOST_ASSERT(quant_mode == "w4a8_mxfp" or quant_mode == "w4a4_mxfp4" or quant_mode == "w8a8_mxfp8");
     DJ_HOST_ASSERT(return_mode == "int8_group64" or return_mode == "bf16_exact");
     const auto code = make_generic_2level_code(
         4u, num_experts, num_shared_experts, num_max_tokens_per_rank, num_topk,
@@ -290,15 +297,16 @@ static void generic_2level_mega_moe(
     std::optional<float> activation_clamp_opt,
     bool fast_math) {
     DJ_HOST_ASSERT(num_domains == 1 or num_domains == 2 or num_domains == 4);
-    DJ_HOST_ASSERT(quant_mode == "w4a8_mxfp" or quant_mode == "w4a4_mxfp4");
+    DJ_HOST_ASSERT(quant_mode == "w4a8_mxfp" or quant_mode == "w4a4_mxfp4" or quant_mode == "w8a8_mxfp8");
     DJ_HOST_ASSERT(return_mode == "int8_group64" or return_mode == "bf16_exact");
-    const bool is_w4a4 = (quant_mode == "w4a4_mxfp4");
+    const bool pack_act_fp4 = (quant_mode == "w4a4_mxfp4");
+    const bool routed_is_fp8 = (quant_mode == "w8a8_mxfp8");
 
     const uint32_t num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
     DJ_HOST_ASSERT(num_ranks == 4 and rank_idx >= 0 and static_cast<uint32_t>(rank_idx) < num_ranks);
     const auto ws = make_workspace(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-        hidden, intermediate_hidden, num_shared_experts, is_w4a4);
+        hidden, intermediate_hidden, num_shared_experts, pack_act_fp4);
 
     DJ_HOST_ASSERT(sym_buffer.dim() == 1 and sym_buffer.scalar_type() == torch::kInt8 and sym_buffer.is_contiguous());
     DJ_HOST_ASSERT(static_cast<uint64_t>(sym_buffer.nbytes()) >= ws.get_num_bytes());
@@ -321,17 +329,17 @@ static void generic_2level_mega_moe(
     }
 
     const auto l1 = check_weights_generic(
-        l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank, is_w4a4);
+        l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank, routed_is_fp8);
     const auto l2 = check_weights_generic(
-        l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank, is_w4a4);
+        l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank, routed_is_fp8);
     layout::LinearWeights sh_l1{nullptr, nullptr}, sh_l2{nullptr, nullptr};
     if (num_shared_experts > 0) {
         sh_l1 = check_weights_generic(
             shared_l1_weights_tuple_opt.value(),
-            ws.config.shared_intermediate_hidden / (layout::BLOCK_N / 2), hidden, 0, is_w4a4);
+            ws.config.shared_intermediate_hidden / (layout::BLOCK_N / 2), hidden, 0, routed_is_fp8);
         sh_l2 = check_weights_generic(
             shared_l2_weights_tuple_opt.value(),
-            hidden / layout::BLOCK_N, ws.config.shared_intermediate_hidden, 0, is_w4a4);
+            hidden / layout::BLOCK_N, ws.config.shared_intermediate_hidden, 0, routed_is_fp8);
     }
 
     float clamp_val = activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
@@ -420,15 +428,16 @@ static void launch_2level_mega_moe(
     float next_rms_eps = 1e-5f,
     int tp2_local_rows = 0) {
     DJ_HOST_ASSERT(num_domains == 1 or num_domains == 2 or num_domains == 4);
-    DJ_HOST_ASSERT(quant_mode == "w4a8_mxfp" or quant_mode == "w4a4_mxfp4");
+    DJ_HOST_ASSERT(quant_mode == "w4a8_mxfp" or quant_mode == "w4a4_mxfp4" or quant_mode == "w8a8_mxfp8");
     DJ_HOST_ASSERT(return_mode == "int8_group64" or return_mode == "bf16_exact");
-    const bool is_w4a4 = (quant_mode == "w4a4_mxfp4");
+    const bool pack_act_fp4 = (quant_mode == "w4a4_mxfp4");
+    const bool routed_is_fp8 = (quant_mode == "w8a8_mxfp8");
 
     const uint32_t num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
     DJ_HOST_ASSERT(num_ranks == 4 and rank_idx >= 0 and static_cast<uint32_t>(rank_idx) < num_ranks);
     const auto ws = make_workspace(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-        hidden, intermediate_hidden, num_shared_experts, is_w4a4);
+        hidden, intermediate_hidden, num_shared_experts, pack_act_fp4);
 
     DJ_HOST_ASSERT(sym_buffer.dim() == 1 and sym_buffer.scalar_type() == torch::kInt8 and sym_buffer.is_contiguous());
     DJ_HOST_ASSERT(static_cast<uint64_t>(sym_buffer.nbytes()) >= ws.get_num_bytes());
@@ -447,17 +456,17 @@ static void launch_2level_mega_moe(
     }
 
     const auto l1 = check_weights_generic(
-        l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank, is_w4a4);
+        l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank, routed_is_fp8);
     const auto l2 = check_weights_generic(
-        l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank, is_w4a4);
+        l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank, routed_is_fp8);
     layout::LinearWeights sh_l1{nullptr, nullptr}, sh_l2{nullptr, nullptr};
     if (num_shared_experts > 0) {
         sh_l1 = check_weights_generic(
             shared_l1_weights_tuple_opt.value(),
-            ws.config.shared_intermediate_hidden / (layout::BLOCK_N / 2), hidden, 0, is_w4a4);
+            ws.config.shared_intermediate_hidden / (layout::BLOCK_N / 2), hidden, 0, routed_is_fp8);
         sh_l2 = check_weights_generic(
             shared_l2_weights_tuple_opt.value(),
-            hidden / layout::BLOCK_N, ws.config.shared_intermediate_hidden, 0, is_w4a4);
+            hidden / layout::BLOCK_N, ws.config.shared_intermediate_hidden, 0, routed_is_fp8);
     }
 
     float clamp_val = activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());

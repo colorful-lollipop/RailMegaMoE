@@ -59,6 +59,8 @@ struct RailSpec {
     static constexpr MoEQuantMode kQuantMode = kQuant;
     static constexpr RailReturnMode kReturnMode = kRet;
     static constexpr bool kIsActFP4 = (kQuant == MoEQuantMode::kW4A4MXFP4);
+    static constexpr bool kIsDirectL1B =
+        (kQuant == MoEQuantMode::kW4A4MXFP4) || (kQuant == MoEQuantMode::kW8A8MXFP8);
     static constexpr bool kIsReturnBF16 = (kRet == RailReturnMode::kBf16Exact);
 
     static constexpr uint32_t kMaxRows = ws.config.num_max_tokens_per_rank / kNumDomains;

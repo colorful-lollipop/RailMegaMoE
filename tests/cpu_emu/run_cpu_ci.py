@@ -42,6 +42,10 @@ VARIANTS = [
     ("w4a4_ep8_b64_bf16ret", 2, 128, 0, 128, 8, 6144, 2048, "kW4A4MXFP4", "kBf16Exact", 1, 256),
     ("w4a4_ep4_b64_ubonly_shared1", 1, 256, 1, 64, 8, 6144, 2048, "kW4A4MXFP4", "kBf16Exact", 1, 256),
     ("w4a4_ep4_b128_ubonly", 1, 256, 0, 128, 8, 6144, 2048, "kW4A4MXFP4", "kBf16Exact", 1, 256),
+    ("w8a8_ep16_b64_int8ret_shared1", 4, 64, 1, 256, 8, 6144, 2048, "kW8A8MXFP8", "kInt8Group64", 1, 256),
+    ("w8a8_ep16_b64_bf16ret_shared1", 4, 64, 1, 256, 8, 6144, 2048, "kW8A8MXFP8", "kBf16Exact", 1, 256),
+    ("w8a8_ep8_b64_int8ret", 2, 128, 0, 128, 8, 6144, 2048, "kW8A8MXFP8", "kInt8Group64", 1, 256),
+    ("w8a8_ep4_b64_ubonly_shared1", 1, 256, 1, 64, 8, 6144, 2048, "kW8A8MXFP8", "kBf16Exact", 1, 256),
 ]
 
 
@@ -170,7 +174,9 @@ static void __instantiate() {{
     warn_variants = [it["variant"] for it in items if it["has_warnings"]]
     if warn_variants:
         first_w = next(it["warning_text"] for it in items if it["has_warnings"])
-        raise RuntimeError(f"Expected 0 compiler warnings across all 17 ELFs, got warnings in {warn_variants}:\n{first_w}")
+        raise RuntimeError(
+            f"Expected 0 compiler warnings across all {len(VARIANTS)} ELFs, got warnings in {warn_variants}:\n{first_w}"
+        )
 
     return {
         "header_count": len(list(INC_DIR.rglob("*.hpp"))),

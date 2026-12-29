@@ -2,11 +2,11 @@
 
 **English** | [简体中文](README_CN.md)
 
-RailMegaMoE is a single-kernel, hierarchical Mixture-of-Experts (MoE) and decoder sublayer fusion library for **Ascend 950PR (`dav-3510`)** NPUs. It scales MegaMoE across `EP4`, `EP8`, and `EP16` with `W4A4` / `W4A8` routed experts and optional `W8A8` shared experts. All device kernels are compiled at runtime via DeepJIT from a lightweight 16-header C++20 codebase, requiring no kernel compilation during installation.
+RailMegaMoE is a single-kernel, hierarchical Mixture-of-Experts (MoE) and decoder sublayer fusion library for **Ascend 950PR (`dav-3510`)** NPUs. It scales MegaMoE across `EP4`, `EP8`, and `EP16` with `W4A4` / `W4A8` / `W8A8` routed experts and optional `W8A8` shared experts. All device kernels are compiled at runtime via DeepJIT from a lightweight 16-header C++20 codebase, requiring no kernel compilation during installation.
 
 On 16-NPU Ascend 950PR servers, high-bandwidth `UB_MEM` symmetric memory spans 4-NPU physical islands. Flat 16-way PCIe IPC exhausts PCIe ATU entries, while splitting communication and compute across stages adds launch and synchronization overhead. RailMegaMoE bridges islands with a 2-level rail topology — each NPU maps only its 4-NPU `UB_MEM` domain plus at most 3 same-lane cross-island PCIe peers — fusing the entire MoE sublayer into a single `NPUGraph` / `ACLGraph`-capturable kernel launch.
 
-Despite its compact design (zero warnings across all 17 `dav-3510` ELF variants on CANN 9.2+, backed by a zero-NPU 16-thread bit-exact C++20 emulator), RailMegaMoE delivers up to **2.25×** lower sublayer latency on 16-NPU Ascend 950PR (`97.7 µs` vs `219.9 µs`) and up to **+17.8%** higher pure-decode throughput in `vllm-ascend`.
+Despite its compact design (zero warnings across all 21 `dav-3510` ELF variants on CANN 9.2+, backed by a zero-NPU 16-thread bit-exact C++20 emulator), RailMegaMoE delivers up to **2.25×** lower sublayer latency on 16-NPU Ascend 950PR (`97.7 µs` vs `219.9 µs`) and up to **+17.8%** higher pure-decode throughput in `vllm-ascend`.
 
 ## Design
 
@@ -124,10 +124,11 @@ For production `vllm-ascend` integration (`TP2 × DP8 × EP16`, zero-duplicate-H
 ### Core APIs
 
 - **Workspace & Buffer**
-  - `SharedRailWorkspace`: Process-lifetime 4-NPU `UB_MEM` pool and `≤ 3` same-lane PCIe IPC mappings shared across layers.
-  - `RailAsync2LevelBuffer`: Execution buffer supporting generic shapes plus presets `for_w4a4_256e_top8`, `for_w4a8_384e_top6`, and `for_w4a8_128e_top3`; provides `ensure_precompiled`, `run_direct`, and `run_sublayer_direct`.
+  - `SharedRailWorkspace`: Process-lifetime 4-NPU `UB_MEM` pool and `≤ 3` same-lane PCIe IPC mappings shared across layers (including mixed `W4A4` target + `W8A8` speculative draft models).
+  - `RailAsync2LevelBuffer`: Execution buffer supporting generic shapes plus presets `for_w4a4_256e_top8`, `for_w8a8_256e_top8`, `for_w4a8_384e_top6`, and `for_w4a8_128e_top3`; provides `ensure_precompiled`, `run_direct`, and `run_sublayer_direct`.
 - **Weight Packing**
   - `pack_w4a4_routed_weights`: Pack routed (or homogeneous shared) `MXFP4` weights into `FRACTAL_NZ`.
+  - `pack_w8a8_routed_weights`: Pack routed (or homogeneous shared) `W8A8` `MXFP8` weights and `UE8M0` scales into direct `GM -> L1B` `FRACTAL_NZ`.
   - `pack_w4a8_routed_weights`: Pack `W4A8` `MXFP4` weights and `UE8M0` scales.
   - `pack_w8a8_shared_weights`: Pack `W8A8` `MXFP8` shared expert weights (`1×32` row or `32×32` block `UE8M0` scales).
 - **PyTorch Custom Ops & Module**
@@ -141,7 +142,7 @@ For production `vllm-ascend` integration (`TP2 × DP8 × EP16`, zero-duplicate-H
 | Dimension | Supported Options |
 | --- | --- |
 | **Topologies** | `EP4` (`1 × UB4`), `EP8` (`2 × UB4 + 1 IPC`), `EP16` (`4 × UB4 + 3 IPC`) |
-| **Precision** | `w4a4_mxfp4` (`FP4×FP4`), `w4a8_mxfp` (`FP8×FP4`), plus mixed `W8A8 MXFP8` `SharedExpert` |
+| **Precision** | `w4a4_mxfp4` (`FP4×FP4`), `w8a8_mxfp8` (`FP8×FP8` direct `GM -> L1B`), `w4a8_mxfp` (`FP8×FP4`), plus mixed `W8A8 MXFP8` `SharedExpert` |
 | **Return Wire** | `int8_group64` (`-46.9%` PCIe traffic, `cos > 0.99998`), `bf16_exact` (lossless) |
 | **Routing** | `softmax`, `sigmoid`, `sqrtsoftplus` (with `gate_bias`, `renormalize`, `routed_scaling_factor`) |
 | **Placement** | Uniform (`E_phys == E_logical`) or hot-expert replicas (`expert_table` + `table_period`) |
@@ -194,13 +195,13 @@ On a 78-layer MoE decoder (`75` MoE + `3` dense, `EP16 = DP8 × TP2`, `MTP5`, `F
 
 ## Verification & Benchmarking
 
-### Zero-NPU C++20 Emulator & 17-ELF Compile Gate
+### Zero-NPU C++20 Emulator & 21-ELF Compile Gate
 
 ```bash
-# Run 16-thread C++20 bit-exact concurrency & NPUGraph emulator (180 cases, 513M+ BF16 elements, 0 NPU required)
+# Run 16-thread C++20 bit-exact concurrency & NPUGraph emulator (197 cases, 543M+ BF16 elements, 0 NPU required)
 python3 tests/cpu_emu/run_cpu_ci.py
 
-# With CANN 9.2+ installed, also verify all 17 dav-3510 ELF variants compile with 0 errors and 0 warnings
+# With CANN 9.2+ installed, also verify all 21 dav-3510 ELF variants compile with 0 errors and 0 warnings
 python3 tests/cpu_emu/run_cpu_ci.py --compile-cann "$ASCEND_HOME_PATH"
 ```
 

@@ -13,6 +13,7 @@ from .runtime import (
     get_package_root,
     pack_w4a4_routed_weights,
     pack_w4a8_routed_weights,
+    pack_w8a8_routed_weights,
     pack_w8a8_shared_weights,
 )
 
@@ -48,6 +49,7 @@ __all__ = [
     "get_package_root",
     "pack_w4a4_routed_weights",
     "pack_w4a8_routed_weights",
+    "pack_w8a8_routed_weights",
     "pack_w8a8_shared_weights",
     "register_next_layernorm",
     "register_sublayer",

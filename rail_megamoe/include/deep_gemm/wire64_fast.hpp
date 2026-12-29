@@ -24,6 +24,7 @@ namespace deep_gemm::mega_moe {
 enum class MoEQuantMode : uint32_t {
     kW4A8MXFP = 0,   // FP8 E4M3 activations x FP4 E2M1 weights (unpacked by AIV0 to FP8 NZ)
     kW4A4MXFP4 = 1,  // Native 950PR FP4 E2M1 activations x FP4 E2M1 NZ weights (direct GM->L1B, AIV0 free!)
+    kW8A8MXFP8 = 2,  // Native 950PR FP8 E4M3 activations x FP8 E4M3 NZ weights (direct GM->L1B, AIV0 free!)
 };
 
 enum class RailReturnMode : uint32_t {

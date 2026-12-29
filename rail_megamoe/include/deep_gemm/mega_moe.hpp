@@ -666,13 +666,14 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     constexpr PipeEvent<PIPE_MTE1, PIPE_MTE2> kAicL1AEmpty{0}, kAicSFEmpty{Spec::kIsActFP4 ? 2 : 3}, kAicDirectL1BEmpty{Spec::kIsActFP4 ? 4 : 5};
     notify<PIPE_MTE1, PIPE_MTE2, kAicNumL1AStages>(kAicL1AEmpty);
     notify<PIPE_MTE1, PIPE_MTE2, kNumSFStages>(kAicSFEmpty);
-    if constexpr (Spec::kIsActFP4 or kHasSharedExperts)
+    if constexpr (Spec::kIsDirectL1B or kHasSharedExperts)
         notify<PIPE_MTE1, PIPE_MTE2, kAicMaxDirectL1BEvents>(kAicDirectL1BEmpty);
 
     sched::LinearTaskState schedule;
     sched::ExpertCursor<workspace> expert_cursors[2]{};
     uint32_t l1a_stage_idx = 0;
     uint32_t l1b_stage_idx = 0;
+    uint32_t cur_direct_l1b_stages = 0;
     uint32_t sf_stage_idx = 0;
     uint8_t num_issued_gemms = 0;
     bool routed_l1b_initialized = false;
@@ -720,23 +721,11 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
         const bool task_is_fp4 = Spec::kIsActFP4 and (not (is_shared and rdesc.shared_is_fp8));
 
-        // Hand L1B over to AIV0 after shared tasks ONLY in W4A8 routed mode
-        if constexpr (not Spec::kIsActFP4) {
+        // Hand L1B over to AIV0 after shared tasks ONLY in W4A8 routed mode (where AIV0 unpacks FP4->FP8 NZ)
+        if constexpr (not Spec::kIsDirectL1B) {
             if (not is_shared and not routed_l1b_initialized) {
                 l1b_stage_idx = 0;
                 notify_intra_block<PIPE_MTE1, 0, kNumL1BStages>(kL1BEmpty);
-                routed_l1b_initialized = true;
-            }
-        } else {
-            if (not is_shared and not routed_l1b_initialized) {
-                if constexpr (kHasSharedExperts) {
-                    // Non-blocking PIPE_MTE1->PIPE_MTE2 hardware fence (0 PIPE_S/PIPE_M/PIPE_FIX stall!)
-                    // ensuring 128 KiB W8A8 shared_l1b L1->L0B reads complete before 64 KiB W4A4 stages reuse L1B!
-                    for (uint32_t s = 0; s < kAicMaxDirectL1BEvents; ++s)
-                        wait<PIPE_MTE1, PIPE_MTE2>(kAicDirectL1BEmpty, s);
-                    notify<PIPE_MTE1, PIPE_MTE2, kAicMaxDirectL1BEvents>(kAicDirectL1BEmpty);
-                }
-                l1b_stage_idx = 0;
                 routed_l1b_initialized = true;
             }
         }
@@ -754,6 +743,9 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             constexpr uint32_t MAD_M = decltype(mad_m_tag)::value;
             constexpr MoEQuantMode kTaskQuant = decltype(quant_tag)::value;
             constexpr bool kCurFP4 = (kTaskQuant == MoEQuantMode::kW4A4MXFP4);
+            constexpr bool kCurDirectFP8 = (kTaskQuant == MoEQuantMode::kW8A8MXFP8);
+            const bool direct_fp8_b = kCurDirectFP8 or (is_shared and not kCurFP4);
+            const bool use_direct_l1b = kCurFP4 or direct_fp8_b;
             using act_dtype_t = std::conditional_t<kCurFP4, float4_e2m1x2_t, float8_e4m3_t>;
             constexpr uint32_t kActPack = kCurFP4 ? 2u : 1u;
             const uint32_t num_k_bytes = num_k / kActPack;
@@ -795,6 +787,18 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             constexpr l0b_ptr<act_dtype_t> l0b(MAD_N, MAD_K);
             constexpr l0c_ptr<float> l0c(MAD_M, MAD_N);
 
+            // Non-blocking PIPE_MTE1->PIPE_MTE2 hardware fence ONLY when direct-L1B stage geometry changes
+            // (e.g. 128 KiB 2-stage W8A8 Shared -> 64 KiB 4-stage W4A4 Routed, or M<=128 2-stage <-> M=256 3-stage W8A8):
+            if (use_direct_l1b and cur_direct_l1b_stages != kNumSharedL1BStages) {
+                if (cur_direct_l1b_stages != 0u) {
+                    for (uint32_t s = 0; s < kAicMaxDirectL1BEvents; ++s)
+                        wait<PIPE_MTE1, PIPE_MTE2>(kAicDirectL1BEmpty, s);
+                    notify<PIPE_MTE1, PIPE_MTE2, kAicMaxDirectL1BEvents>(kAicDirectL1BEmpty);
+                }
+                l1b_stage_idx = 0;
+                cur_direct_l1b_stages = kNumSharedL1BStages;
+            }
+
             for (uint32_t k_idx = 0; k_idx < num_k; k_idx += BLOCK_K) {
                 const uint32_t valid_k = min(BLOCK_K, num_k - k_idx);
                 const uint32_t sf_pair_idx = k_idx / MX_SF_DIVISOR;
@@ -815,16 +819,19 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                                          weight_sf_l2_hint,
                                          (BLOCK_N * BLOCK_K) / 2, (BLOCK_N * BLOCK_K) / 2);
                     notify<PIPE_MTE2, PIPE_MTE1>(kAicDirectL1BFull, l1b_stage_idx);
-                } else if (is_shared) {
+                } else if (direct_fp8_b) {
                     wait<PIPE_MTE1, PIPE_MTE2>(kAicDirectL1BEmpty, l1b_stage_idx);
                     const uint64_t weight_offset = weight_block_idx * BLOCK_N * num_k;
+                    const auto b_l2_hint = is_shared
+                        ? (reuse_shared_weights ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP)
+                        : weight_sf_l2_hint;
                     asc_set_gm2l1_loop_size(1, 1);
                     asc_set_gm2l1_loop1_stride(0, 0);
                     asc_set_gm2l1_loop2_stride(0, 0);
                     asc_copy_gm2l1_align(shared_l1b[l1b_stage_idx].template ptr<uint8_t>(),
                                          const_cast<__gm__ uint8_t*>(task_weights.data + weight_offset + static_cast<uint64_t>(k_idx) * BLOCK_N),
                                          1, BLOCK_N * valid_k, 0, 0, false,
-                                         reuse_shared_weights ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP,
+                                         b_l2_hint,
                                          BLOCK_N * BLOCK_K, BLOCK_N * BLOCK_K);
                     notify<PIPE_MTE2, PIPE_MTE1>(kAicDirectL1BFull, l1b_stage_idx);
                 }
@@ -870,7 +877,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 }
 
                 wait<PIPE_MTE2, PIPE_MTE1>(kAicL1AFull, l1a_stage_idx);
-                if (kCurFP4 or is_shared) {
+                if (use_direct_l1b) {
                     wait<PIPE_MTE2, PIPE_MTE1>(kAicDirectL1BFull, l1b_stage_idx);
                 } else {
                     for (uint32_t n_mad_idx = 0; n_mad_idx < BLOCK_N; n_mad_idx += MAD_N)
@@ -894,8 +901,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                         const uint32_t cur_l1b_slot = (l1b_stage_idx + l0c_idx) % kNumL1BStages;
                         wait<PIPE_M, PIPE_MTE1>(kL0BEmpty, l0b_stage_idx);
                         const auto l0b_slot = kCurFP4 ? l0b_ptr<act_dtype_t>(MAD_N, MAD_K, l0b_stage_idx * (L0BSizeBytes / kNumL0Stages)) : l0b[l0b_stage_idx];
-                        const auto l1b_src = kCurFP4 ? l1_ptr<act_dtype_t, Major::K>(BLOCK_N, BLOCK_K, l1b.addr + l1b_stage_idx * L0BSizeBytes) : (is_shared ? shared_l1b[l1b_stage_idx] : l1b[cur_l1b_slot]);
-                        copy_l1_to_l0b(l0b_slot, l1b_src, (kCurFP4 or is_shared) ? n_mad_idx : 0, k_mad_idx);
+                        const auto l1b_src = kCurFP4 ? l1_ptr<act_dtype_t, Major::K>(BLOCK_N, BLOCK_K, l1b.addr + l1b_stage_idx * L0BSizeBytes) : (direct_fp8_b ? shared_l1b[l1b_stage_idx] : l1b[cur_l1b_slot]);
+                        copy_l1_to_l0b(l0b_slot, l1b_src, use_direct_l1b ? n_mad_idx : 0, k_mad_idx);
                         copy_l1_to_l0b_mx(l0b_slot, l1_sfb[sf_stage_idx], n_mad_idx, sf_pair_idx_in_chunk, MAD_K);
                         notify<PIPE_MTE1, PIPE_M>(l0_full, l0b_stage_idx);
 
@@ -955,7 +962,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                     }
                 }
 
-                if (kCurFP4 or is_shared) {
+                if (use_direct_l1b) {
                     notify<PIPE_MTE1, PIPE_MTE2>(kAicDirectL1BEmpty, l1b_stage_idx);
                     l1b_stage_idx = (l1b_stage_idx + 1) % kNumSharedL1BStages;
                 } else {
@@ -977,10 +984,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             if (not task_is_fp4) {
                 if ((is_shared ? num_tokens : valid_m) <= 128)
                     compute(std::integral_constant<uint32_t, 128u>{},
-                            std::integral_constant<MoEQuantMode, MoEQuantMode::kW4A8MXFP>{});
+                            std::integral_constant<MoEQuantMode, MoEQuantMode::kW8A8MXFP8>{});
                 else
                     compute(std::integral_constant<uint32_t, 256u>{},
-                            std::integral_constant<MoEQuantMode, MoEQuantMode::kW4A8MXFP>{});
+                            std::integral_constant<MoEQuantMode, MoEQuantMode::kW8A8MXFP8>{});
             } else {
                 if ((is_shared ? num_tokens : valid_m) <= 128)
                     compute(std::integral_constant<uint32_t, 128u>{},
@@ -992,10 +999,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         } else {
             if ((is_shared ? num_tokens : valid_m) <= 128)
                 compute(std::integral_constant<uint32_t, 128u>{},
-                        std::integral_constant<MoEQuantMode, MoEQuantMode::kW4A8MXFP>{});
+                        std::integral_constant<MoEQuantMode, Spec::kQuantMode>{});
             else
                 compute(std::integral_constant<uint32_t, 256u>{},
-                        std::integral_constant<MoEQuantMode, MoEQuantMode::kW4A8MXFP>{});
+                        std::integral_constant<MoEQuantMode, Spec::kQuantMode>{});
         }
 
         asc_store_dev(num_issued_gemms_ptr, ++ num_issued_gemms);
@@ -1059,7 +1066,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ bfloat1
 
     notify_intra_block<PIPE_MTE3, 1, kNumEpilogueStages>(kEpilogueEmpty);
     notify<PIPE_MTE3, PIPE_MTE2, kNumPushStages>(kPushEmpty);
-    if constexpr (not Spec::kIsActFP4)
+    if constexpr (not Spec::kIsDirectL1B)
         notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
     const uint32_t rail_my_domain = rdesc.my_domain;
 
@@ -1366,7 +1373,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ bfloat1
     uint32_t push_stage_cursor = 0;
     bool p0_local_registered = false;
     bool p0_announced = false;
-    const bool use_unified_56aiv_ret = ((not Spec::kIsActFP4) or (rdesc.rows <= 24u)) and (rdesc.mirror_lut == nullptr);
+    const bool use_unified_56aiv_ret = ((not Spec::kIsDirectL1B) or (rdesc.rows <= 24u)) and (rdesc.mirror_lut == nullptr);
 
     // Stream Panel-0 BF16 rows (cols 0 .. kPanelCols-1) over intra-island UB_MEM with continuous prefix-row AIV1 rotation!
     const auto advance_combine_push_p0 = [&]() __aicore__ -> bool {
@@ -1516,7 +1523,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ bfloat1
             metadata_ready = true;
         }
 
-        const bool pull_finished = metadata_ready and (Spec::kIsActFP4 or pull.pool_block_idx == num_total_m_blocks);
+        const bool pull_finished = metadata_ready and (Spec::kIsDirectL1B or pull.pool_block_idx == num_total_m_blocks);
         // Advance epilogue AND never starve `advance_combine_push_p0` once `pull_finished` is true!
         const bool epi_progressed = advance_epilogue();
         if (metadata_ready) {
@@ -1525,7 +1532,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ bfloat1
             } else if (prefer_push and (advance_combine_push_p0() or advance_combine_push())) {
                 prefer_push = false;
             } else {
-                if constexpr (not Spec::kIsActFP4)
+                if constexpr (not Spec::kIsDirectL1B)
                     advance_dispatch_pull();
                 prefer_push = true;
             }
@@ -1648,8 +1655,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ bfloat16_t* output, __gm__ in
     // Round-21B 3-Regime Silicon-Optimal Return:
     //   - `B <= 24` (`C = 1..64` & `B = 1..24`): single-handshake 56-AIV unified return (0 cross-subblock NOTALLOC_CLEAN contention!)
     //   - `B > 24`  (`B = 32..64`): 28-AIV0 Panel-0 overlap during long FC2 + 56-AIV cooperative Panel-1 return!
-    const bool use_unified_56aiv_ret = ((not Spec::kIsActFP4) or (rail_rows <= 24u)) and (rail_desc.mirror_lut == nullptr);
-    const bool use_hybrid_56aiv_p1_ret = Spec::kIsActFP4 and (rail_rows > 24u) and (rail_desc.mirror_lut == nullptr);
+    const bool use_unified_56aiv_ret = ((not Spec::kIsDirectL1B) or (rail_rows <= 24u)) and (rail_desc.mirror_lut == nullptr);
+    const bool use_hybrid_56aiv_p1_ret = Spec::kIsDirectL1B and (rail_rows > 24u) and (rail_desc.mirror_lut == nullptr);
 
     // AIV0: metadata and routed weights
     if (subblock_idx == 0) {
@@ -1668,7 +1675,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ bfloat16_t* output, __gm__ in
             rail_record_cycle_probe<workspace, 7>(buffer);
         }
 
-        if constexpr (not Spec::kIsActFP4) {
+        if constexpr (not Spec::kIsDirectL1B) {
             aiv0_weight_pipeline<workspace, kOverlapReduce>(buffer, output, num_tokens, reduce, num_total_m_blocks, weights, core_idx);
         } else {
             aiv0_w4a4_dispatch_pull<workspace, kOverlapReduce, Spec>(buffer, num_tokens, num_total_m_blocks, core_idx, sym_buffer, rail_desc);

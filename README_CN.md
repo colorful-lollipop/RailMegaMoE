@@ -2,11 +2,11 @@
 
 [English](README.md) | **简体中文**
 
-RailMegaMoE 是面向 **昇腾 950PR (`dav-3510`)** NPU 的单内核分层混合专家（MoE）与完整 Decoder 子层融合算子库，支持 `EP4`、`EP8` 与 `EP16` 拓扑，覆盖 `W4A4` / `W4A8` 路由专家及可选的 `W8A8` 共享专家。全部设备侧内核仅由 16 个 C++20 头文件组成，并在运行时通过 DeepJIT 动态编译，安装阶段无需预编译内核。
+RailMegaMoE 是面向 **昇腾 950PR (`dav-3510`)** NPU 的单内核分层混合专家（MoE）与完整 Decoder 子层融合算子库，支持 `EP4`、`EP8` 与 `EP16` 拓扑，覆盖 `W4A4` / `W4A8` / `W8A8` 路由专家及可选的 `W8A8` 共享专家。全部设备侧内核仅由 16 个 C++20 头文件组成，并在运行时通过 DeepJIT 动态编译，安装阶段无需预编译内核。
 
 在 16 卡昇腾 950PR 服务器上，高带宽 `UB_MEM` 对称内存的物理域为 4 卡岛。直接叠加 16 卡扁平 PCIe IPC 会耗尽 PCIe ATU 表项，而将跨岛通信与计算拆成多阶段算子则会带来显著的核启动与同步开销。RailMegaMoE 采用两级分层轨道拓扑——每张 NPU 仅映射岛内 4 卡 `UB_MEM` 与最多 3 个同车道跨岛 PCIe Peer——将整个 MoE 子层融合进单次可被 `NPUGraph` / `ACLGraph` 捕获的 kernel 发射中。
 
-在保持代码轻量的同时（CANN 9.2+ 下 17 个 `dav-3510` ELF 变体全部 0 告警编译，并配套无卡 16 线程逐比特 C++20 并发仿真器），RailMegaMoE 在 16 卡 950PR 真机上将单子层耗时最高降低 **2.25×**（`97.7 µs` vs `219.9 µs`），并在 `vllm-ascend` 中实现最高 **+17.8%** 的纯 Decode 吞吐提升。
+在保持代码轻量的同时（CANN 9.2+ 下 21 个 `dav-3510` ELF 变体全部 0 告警编译，并配套无卡 16 线程逐比特 C++20 并发仿真器），RailMegaMoE 在 16 卡 950PR 真机上将单子层耗时最高降低 **2.25×**（`97.7 µs` vs `219.9 µs`），并在 `vllm-ascend` 中实现最高 **+17.8%** 的纯 Decode 吞吐提升。
 
 ## 架构设计
 
@@ -124,10 +124,11 @@ next_ag_hidden, next_residual = sublayer(hidden_shard_bf16, residual_shard_bf16)
 ### 核心 API
 
 - **工作区与执行缓冲**
-  - `SharedRailWorkspace`：进程级 4 卡 `UB_MEM` 内存池与 `≤ 3` 个同车道 PCIe IPC 映射，供多层共享切片。
-  - `RailAsync2LevelBuffer`：支持通用配置及 `for_w4a4_256e_top8`、`for_w4a8_384e_top6`、`for_w4a8_128e_top3` 预设，提供 `ensure_precompiled`、`run_direct` 与 `run_sublayer_direct`。
+  - `SharedRailWorkspace`：进程级 4 卡 `UB_MEM` 内存池与 `≤ 3` 个同车道 PCIe IPC 映射，供多层（含 `W4A4` 主干 + `W8A8` 投机草稿层混合精度模型）共享切片。
+  - `RailAsync2LevelBuffer`：支持通用配置及 `for_w4a4_256e_top8`、`for_w8a8_256e_top8`、`for_w4a8_384e_top6`、`for_w4a8_128e_top3` 预设，提供 `ensure_precompiled`、`run_direct` 与 `run_sublayer_direct`。
 - **权重打包**
   - `pack_w4a4_routed_weights`：将路由（或同精度共享）`MXFP4` 权重打包为 `FRACTAL_NZ` 布局。
+  - `pack_w8a8_routed_weights`：将路由（或同精度共享）`W8A8` `MXFP8` 权重与 `UE8M0` 缩放因子打包为直通 `GM -> L1B` 的 `FRACTAL_NZ` 布局。
   - `pack_w4a8_routed_weights`：打包 `W4A8` `MXFP4` 权重与 `UE8M0` 缩放因子。
   - `pack_w8a8_shared_weights`：打包 `W8A8` `MXFP8` 共享专家权重（支持 `1×32` 行级与 `32×32` 块级 `UE8M0`）。
 - **PyTorch 自定义算子与模块**
@@ -141,7 +142,7 @@ next_ag_hidden, next_residual = sublayer(hidden_shard_bf16, residual_shard_bf16)
 | 维度 | 支持选项 |
 | --- | --- |
 | **EP 拓扑** | `EP4`（`1 × UB4`）、`EP8`（`2 × UB4 + 1 IPC`）、`EP16`（`4 × UB4 + 3 IPC`） |
-| **量化精度** | `w4a4_mxfp4`（`FP4×FP4`）、`w4a8_mxfp`（`FP8×FP4`），支持混合 `W8A8 MXFP8` 共享专家 |
+| **量化精度** | `w4a4_mxfp4`（`FP4×FP4`）、`w8a8_mxfp8`（`FP8×FP8` 直通 `GM -> L1B`）、`w4a8_mxfp`（`FP8×FP4`），支持混合 `W8A8 MXFP8` 共享专家 |
 | **回传格式** | `int8_group64`（减少 `46.9%` PCIe 流量，`cos > 0.99998`）、`bf16_exact`（无损） |
 | **路由函数** | `softmax`、`sigmoid`、`sqrtsoftplus`（支持 `gate_bias`、`renormalize`、`routed_scaling_factor`） |
 | **专家排布** | 均匀分布（`E_phys == E_logical`）或热点专家冗余副本表（`expert_table` + `table_period`） |
@@ -194,13 +195,13 @@ next_ag_hidden, next_residual = sublayer(hidden_shard_bf16, residual_shard_bf16)
 
 ## 验证与基准测试
 
-### 无卡 C++20 仿真与 17 变体零告警编译门禁
+### 无卡 C++20 仿真与 21 变体零告警编译门禁
 
 ```bash
-# 运行 16 线程 C++20 逐比特并发与 NPUGraph 仿真（180 个用例、5.13 亿+ BF16 元素，无需 NPU）
+# 运行 16 线程 C++20 逐比特并发与 NPUGraph 仿真（197 个用例、5.43 亿+ BF16 元素，无需 NPU）
 python3 tests/cpu_emu/run_cpu_ci.py
 
-# 若本地已安装 CANN 9.2+，可同时校验全部 17 个 dav-3510 ELF 变体 0 Error / 0 Warning 编译
+# 若本地已安装 CANN 9.2+，可同时校验全部 21 个 dav-3510 ELF 变体 0 Error / 0 Warning 编译
 python3 tests/cpu_emu/run_cpu_ci.py --compile-cann "$ASCEND_HOME_PATH"
 ```
 

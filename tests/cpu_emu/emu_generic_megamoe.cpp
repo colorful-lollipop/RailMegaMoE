@@ -28,7 +28,7 @@
 
 namespace emu {
 
-enum class QuantMode : uint32_t { kW4A8MXFP = 0, kW4A4MXFP4 = 1 };
+enum class QuantMode : uint32_t { kW4A8MXFP = 0, kW4A4MXFP4 = 1, kW8A8MXFP8 = 2 };
 enum class ReturnMode : uint32_t { kInt8Group64 = 0, kBf16Exact = 1 };
 
 inline constexpr uint32_t align_up(uint32_t v, uint32_t a) { return ((v + a - 1) / a) * a; }
@@ -735,6 +735,15 @@ ModelSpec make_w4a4_256e_spec(uint32_t num_domains = 4,
     };
 }
 
+ModelSpec make_w8a8_256e_spec(uint32_t num_domains = 4,
+                              uint32_t max_rows = 64,
+                              ReturnMode ret_mode = ReturnMode::kInt8Group64) {
+    return ModelSpec{
+        "W8A8-256e-Top8", num_domains, 256, 8, 6144, 2048, max_rows,
+        QuantMode::kW8A8MXFP8, ret_mode, 3.402823466e38f
+    };
+}
+
 // 16-expert physical bank storing PRE-DECODED float weights alongside exact FP4/FP8 quantized weights,
 // making inner dot products 100% bit-exact AND blazing fast (zero per-row LUT / vector mallocs!).
 struct GenericWeightBank {
@@ -795,14 +804,16 @@ struct GenericWeightBank {
             return ue8m0_to_float(exp_u8);
         };
 
-        for (auto& v : w.l1_w) v = sample_elem_for(w.quant_mode, false);
-        for (auto& v : w.l1_s) v = sample_scale_for(w.quant_mode, 3, false);
-        for (auto& v : w.l2_w) v = sample_elem_for(w.quant_mode, false);
-        for (auto& v : w.l2_s) v = sample_scale_for(w.quant_mode, 3, false);
-        for (auto& v : w.sh_l1_w) v = sample_elem_for(w.sh_quant_mode, mixed_fp8_shared);
-        for (auto& v : w.sh_l1_s) v = sample_scale_for(w.sh_quant_mode, 2, mixed_fp8_shared);
-        for (auto& v : w.sh_l2_w) v = sample_elem_for(w.sh_quant_mode, mixed_fp8_shared);
-        for (auto& v : w.sh_l2_s) v = sample_scale_for(w.sh_quant_mode, 2, mixed_fp8_shared);
+        const bool routed_true_fp8 = (w.quant_mode == QuantMode::kW8A8MXFP8);
+        const bool shared_true_fp8 = mixed_fp8_shared || (w.sh_quant_mode == QuantMode::kW8A8MXFP8);
+        for (auto& v : w.l1_w) v = sample_elem_for(w.quant_mode, routed_true_fp8);
+        for (auto& v : w.l1_s) v = sample_scale_for(w.quant_mode, 3, routed_true_fp8);
+        for (auto& v : w.l2_w) v = sample_elem_for(w.quant_mode, routed_true_fp8);
+        for (auto& v : w.l2_s) v = sample_scale_for(w.quant_mode, 3, routed_true_fp8);
+        for (auto& v : w.sh_l1_w) v = sample_elem_for(w.sh_quant_mode, shared_true_fp8);
+        for (auto& v : w.sh_l1_s) v = sample_scale_for(w.sh_quant_mode, 2, shared_true_fp8);
+        for (auto& v : w.sh_l2_w) v = sample_elem_for(w.sh_quant_mode, shared_true_fp8);
+        for (auto& v : w.sh_l2_s) v = sample_scale_for(w.sh_quant_mode, 2, shared_true_fp8);
         return w;
     }
 };
@@ -3015,7 +3026,12 @@ CaseResult verify_r20_w4a4_256e_tp2_rs_ag_sublayer_case(const std::string& name,
                 rmid, norm_bf16.data(), q_routed.data(), sf_routed.data(), q_sh8.data(), sf_sh8.data(),
                 H, sub.rms_eps, spec.quant_mode, true, true);
 
-            compute_expert_row_fast(weights, 0, true, q_sh8.data(), sf_sh8.data(), spec.clamp_val, true, scratch, shared_bf16.data(), 0, H);
+            const bool use_sh8 = (spec.quant_mode == QuantMode::kW4A4MXFP4);
+            compute_expert_row_fast(
+                weights, 0, true,
+                use_sh8 ? q_sh8.data() : q_routed.data(),
+                use_sh8 ? sf_sh8.data() : sf_routed.data(),
+                spec.clamp_val, true, scratch, shared_bf16.data(), 0, H);
 
             uint32_t active_dom_mask = 0u;
             if (!idle) {
@@ -3162,10 +3178,15 @@ CaseResult verify_r20_w4a4_256e_tp2_rs_ag_sublayer_case(const std::string& name,
                         sh_fp8_act.data() + static_cast<size_t>(r) * H,
                         sh_fp8_sf.data() + static_cast<size_t>(r) * (H / 32),
                         H, sub.rms_eps, spec.quant_mode, true, true);
+                    const bool use_sh8 = (spec.quant_mode == QuantMode::kW4A4MXFP4);
                     uint16_t* sh_dst = me->combine_input.data() + (static_cast<size_t>(topk) * max_tok + r) * H;
-                    compute_expert_row_fast(weights, 0, true, sh_fp8_act.data() + static_cast<size_t>(r) * H,
-                                            sh_fp8_sf.data() + static_cast<size_t>(r) * (H / 32),
-                                            spec.clamp_val, true, scratch, sh_dst, 0, H);
+                    compute_expert_row_fast(
+                        weights, 0, true,
+                        use_sh8 ? (sh_fp8_act.data() + static_cast<size_t>(r) * H)
+                                : (me->entry_quant_act.data() + static_cast<size_t>(r) * act_bytes),
+                        use_sh8 ? (sh_fp8_sf.data() + static_cast<size_t>(r) * (H / 32))
+                                : (me->entry_quant_sf.data() + static_cast<size_t>(r) * sf_bytes),
+                        spec.clamp_val, true, scratch, sh_dst, 0, H);
                 }
 
                 // Step C: MegaGate + `active_mask` (`!idle && r < l_rows`) + Sparse Push
@@ -3875,6 +3896,68 @@ int main(int argc, char** argv) {
             assert(ra.bf16_bit_mismatches == 0);
             total_bf16_checked += ra.bf16_elements_checked;
             case_results.push_back(ra);
+        }
+
+        // 8F. Native W8A8_MXFP8 Routed + W8A8_MXFP8 Shared (`W8A8-256e-Top8`, 6144x2048) Full Unreduced,
+        //     Multi-Topology (EP16/EP8/EP4 B=1..64), Full Sublayer, and In-Kernel TP2 RS/AG + Idle-DP Verification!
+        {
+            for (ReturnMode rmode : {ReturnMode::kInt8Group64, ReturnMode::kBf16Exact}) {
+                auto w8_full_spec = make_w8a8_256e_spec(4, 16, rmode);
+                auto w8_full_bank = GenericWeightBank::create(w8_full_spec, 6144, 2048, 0x88886144ULL, /*mixed_fp8_shared=*/true);
+                auto p8_full = SublayerParams::create(w8_full_spec, 6144, 0x88880001ULL, /*sigmoid=*/1u, 1e-5f, 2.5f, true);
+                std::vector<std::unique_ptr<GenericCardMemory>> cl_w8_full;
+                for (int c = 0; c < 16; ++c) cl_w8_full.push_back(std::make_unique<GenericCardMemory>(w8_full_spec, 16, true));
+                std::vector<uint16_t> x8, r8;
+                generate_inputs_generic(w8_full_spec, 2, 0x8800aULL, 1.25f, x8, dq, dsf);
+                generate_inputs_generic(w8_full_spec, 2, 0x8800bULL, 0.95f, r8, dq, dsf);
+                std::string nm = std::string("sublayer_w8a8_256e_full_6144x2048_AddRMSNorm_MegaGate_sigmoid_W8A8Shared_W8A8Routed_") +
+                                 (rmode == ReturnMode::kBf16Exact ? "bf16ret" : "int8ret") + "_ExitRes_B2";
+                auto rw8 = verify_sublayer_case(nm, w8_full_spec, cl_w8_full, w8_full_bank, p8_full, 2, x8, r8, true);
+                assert(rw8.bf16_bit_mismatches == 0);
+                total_bf16_checked += rw8.bf16_elements_checked;
+                case_results.push_back(rw8);
+            }
+
+            for (uint32_t ndom : {4u, 2u, 1u}) {
+                const ReturnMode rmode = (ndom == 1u) ? ReturnMode::kBf16Exact : ReturnMode::kInt8Group64;
+                auto w8_spec = make_w8a8_256e_spec(ndom, 64, rmode);
+                auto w8_fast = GenericWeightBank::create(w8_spec, 128, 128, 0x885400ULL + ndom, true);
+                std::vector<std::unique_ptr<GenericCardMemory>> cl_w8;
+                uint32_t slots = (w8_spec.logical_experts / ndom) / 4u;
+                for (uint32_t c = 0; c < w8_spec.num_cards(); ++c)
+                    cl_w8.push_back(std::make_unique<GenericCardMemory>(w8_spec, slots, true));
+                for (uint32_t B : {1u, 16u, 32u, 64u}) {
+                    std::vector<uint16_t> raw_bf16;
+                    std::vector<uint8_t> pre_q, pre_sf;
+                    std::vector<int32_t> ids;
+                    std::vector<float> gates;
+                    generate_inputs_generic(w8_spec, B, 0x887000ULL + ndom * 100u + B, 1.4f, raw_bf16, pre_q, pre_sf);
+                    generate_w4a4_256e_routes(w8_spec, B, 0x888000ULL + ndom * 100u + B, (B >= 32u ? 1.15 : 0.8), ids, gates);
+                    auto opt = make_generic_options(w8_spec, true, /*fuse_shared=*/(B >= 16u), /*jitter=*/(B >= 16u), /*fused_bf16=*/(B != 16u));
+                    std::ostringstream nm;
+                    nm << "w8a8_256e_EP" << w8_spec.num_cards() << "_B" << B;
+                    auto rw = verify_generic_case(nm.str(), w8_spec, cl_w8, w8_fast, opt, B, raw_bf16, pre_q, pre_sf, ids, gates);
+                    assert(rw.bf16_bit_mismatches == 0);
+                    total_bf16_checked += rw.bf16_elements_checked;
+                    case_results.push_back(rw);
+                }
+            }
+
+            auto w8_tp2_spec = make_w8a8_256e_spec(4, 32, ReturnMode::kInt8Group64);
+            auto w8_tp2_bank = GenericWeightBank::create(w8_tp2_spec, 128, 128, 0x882020ULL, true);
+            auto p8_tp2 = SublayerParams::create(w8_tp2_spec, 128, 0x882021ULL, /*sigmoid=*/1u, 1e-5f, 2.5f, true);
+            std::vector<std::unique_ptr<GenericCardMemory>> cl_w8_tp2;
+            for (int c = 0; c < 16; ++c) cl_w8_tp2.push_back(std::make_unique<GenericCardMemory>(w8_tp2_spec, 16, true));
+            for (auto [B, act_dp, asym] : std::array<std::tuple<uint32_t, uint32_t, bool>, 3>{{{2u, 1u, false}, {8u, 4u, true}, {16u, 8u, false}}}) {
+                std::ostringstream nm;
+                nm << "w8a8_256e_tp2_RS_AG_IdleBypass_actDP" << act_dp << (asym ? "_asym" : "") << "_B" << B;
+                auto rtp = verify_r20_w4a4_256e_tp2_rs_ag_sublayer_case(
+                    nm.str(), w8_tp2_spec, cl_w8_tp2, w8_tp2_bank, p8_tp2, next_gamma, 1e-5f, B, act_dp,
+                    /*skip_idle_local=*/true, /*asymmetric_tp2_idle=*/asym);
+                assert(rtp.bf16_bit_mismatches == 0);
+                total_bf16_checked += rtp.bf16_elements_checked;
+                case_results.push_back(rtp);
+            }
         }
     }
 
