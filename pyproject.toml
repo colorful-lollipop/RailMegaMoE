@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rail-megamoe"
 version = "0.1.0"
-description = "Single-kernel 2-level hierarchical tile-pipelined MegaMoE & full sublayer fusion for Ascend 950PR NPUs"
+description = "Single-kernel MegaMoE and sublayer fusion library for Ascend 950PR NPUs"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

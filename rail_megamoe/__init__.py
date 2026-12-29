@@ -1,5 +1,4 @@
-"""RailMegaMoE: Single-Kernel 2-Level Hierarchical Tile-Pipelined MegaMoE & Full Sublayer Fusion
-for Ascend 950PR (`dav-3510`) NPUs."""
+"""RailMegaMoE: Single-kernel MegaMoE and sublayer fusion library for Ascend 950PR NPUs."""
 
 from __future__ import annotations
 
