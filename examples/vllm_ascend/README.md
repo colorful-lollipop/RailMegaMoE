@@ -2,9 +2,10 @@
 
 [`sublayer_plugin.py`](sublayer_plugin.py) shows the production integration pattern for `vllm-ascend` under `FULL_DECODE_ONLY` `ACLGraph` capture (`TP2 × DP8 × EP16` or `DP16 × EP16`):
 
-1. **Zero-Duplicate-HBM Weight Packing**:
-   - Intercept `process_weights_after_loading` on routed (`W4A4` / `W4A8`) and shared (`W8A8`) expert modules.
-   - Pack directly into 950PR `FRACTAL_NZ` (`rmm.pack_w4a4_routed_weights`, `rmm.pack_w4a8_routed_weights`, `rmm.pack_w8a8_shared_weights`) and release the original GMM parameter storages (`gmm_bytes = 0`).
+1. **Zero-Duplicate-HBM Weight Packing & Mixed `W4A4 + W8A8` Pool Coexistence**:
+   - Intercept `process_weights_after_loading` on routed (`W4A4`, `W4A8`, or `W8A8`) and shared (`W8A8`) expert modules, unwrapping multi-level `AscendRoutedExperts` / `AscendFusedMoEMethod` quant-method adapters (`_resolve_moe_quant_type`) and guarding unfused fallback layers (`_rail_skip_routed_pack`).
+   - Pack directly into 950PR `FRACTAL_NZ` (`rmm.pack_w4a4_routed_weights`, `rmm.pack_w8a8_routed_weights`, `rmm.pack_w4a8_routed_weights`, `rmm.pack_w8a8_shared_weights`) and release the original GMM parameter storages (`gmm_bytes = 0`).
+   - For mixed-precision checkpoints (e.g., `W4A4` target MoE layers + `W8A8` speculative draft / `MTP` MoE layers), lazily allocate both `for_w4a4_256e_top8` and `for_w8a8_256e_top8` buffers from the **same** `512 MiB` `SharedRailWorkspace` (`350.0 MiB` combined slice footprint, `≤ 3` PCIe IPC mappings total).
 2. **Preserve `o_proj` MC2 `ReduceScatter` + Fuse Exit `Next-Layer RMSNorm & UB2 AllGather`**:
    - Keep `o_proj + tensor_model_parallel_reduce_scatter` intact so `vllm-ascend`'s `MatmulReduceScatterFusionPass` lowers it to hardware MC2 `npu_mm_reduce_scatter_base`.
    - Replace `post_attention_layernorm + mlp + next_layer.input_layernorm + tensor_model_parallel_all_gather` with a single `torch.ops.rail_megamoe.sublayer_ag` launch (`192 B` `RailCallArgs` passed by value into `aclrtLaunchKernelWithHostArgs`, 100% `ACLGraph`-capturable across 40–106 layers sharing one `512 MiB` `SharedRailWorkspace`).

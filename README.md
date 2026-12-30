@@ -6,7 +6,7 @@ RailMegaMoE is a single-kernel, hierarchical Mixture-of-Experts (MoE) and decode
 
 On 16-NPU Ascend 950PR servers, high-bandwidth `UB_MEM` symmetric memory spans 4-NPU physical islands. Flat 16-way PCIe IPC exhausts PCIe ATU entries, while splitting communication and compute across stages adds launch and synchronization overhead. RailMegaMoE bridges islands with a 2-level rail topology — each NPU maps only its 4-NPU `UB_MEM` domain plus at most 3 same-lane cross-island PCIe peers — fusing the entire MoE sublayer into a single `NPUGraph` / `ACLGraph`-capturable kernel launch.
 
-Despite its compact design (zero warnings across all 21 `dav-3510` ELF variants on CANN 9.2+, backed by a zero-NPU 16-thread bit-exact C++20 emulator), RailMegaMoE delivers up to **2.25×** lower sublayer latency on 16-NPU Ascend 950PR (`97.7 µs` vs `219.9 µs`) and up to **+17.8%** higher pure-decode throughput in `vllm-ascend`.
+Despite its compact design (zero warnings across all 21 `dav-3510` ELF variants on CANN 9.2+, backed by a zero-NPU 16-thread bit-exact C++20 emulator), RailMegaMoE delivers up to **2.25×** lower `W4A4` sublayer latency (`97.7 µs` vs `219.9 µs`), up to **3.87×** lower `W8A8` sublayer latency over 16-NPU `HCCL + GroupedMatmul` (**1.67×** median / **2.83×** `P95` over 2-level island `HCCL + UB4 MegaMoE` with dual-stream overlap), and up to **+17.8%** higher pure-decode throughput in `vllm-ascend`.
 
 ## Design
 
@@ -189,6 +189,24 @@ Measured on a 16-NPU Ascend 950PR (`dav-3510`) node under `NPUGraph` replay, rep
 | `384e Top-6` | 16 | 281.5 | **166.8** | **1.69×** |
 | `128e Top-3` Draft | 4 | 168.0 | **79.6** | **2.11×** |
 
+### W8A8 Routed + W8A8 Shared (Single-Stream & Dual-Stream Overlap)
+
+256 routed experts (`Top-8`, native `W8A8_MXFP8` direct `GM -> L1B`) + 1 `W8A8` shared expert, `H = 6144`, `I = 2048`, `TP2 × DP8 × EP16`, full sublayer + exit `AddRMSNorm` + intra-UB2 `TP2 AllGather`:
+
+| Concurrency | Rows / Rank | Active DP | 16-NPU `HCCL+GMM` 1S / 2S (µs) | 2-Level `HCCL+UB4` 1S / 2S (µs) | RailMegaMoE W8A8 (µs) | vs `HCCL+GMM` (2S) | vs `2-Level UB4` (2S) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `C = 1` | 2 | 1 / 8 | 561.2 / 546.7 | 258.1 / 240.9 | **154.6** | **3.54×** | **1.56×** |
+| `C = 2` | 2 | 2 / 8 | 558.7 / 545.6 | 297.6 / 282.0 | **198.3** | **2.75×** | **1.42×** |
+| `C = 4` | 2 | 4 / 8 | 558.7 / 545.1 | 405.3 / 387.7 | **298.7** | **1.83×** | **1.30×** |
+| `B = 1` | 1 | 8 / 8 | 499.5 / 480.3 | 409.3 / 395.2 | **328.0** | **1.46×** | **1.21×** |
+| `C = 8` | 2 | 8 / 8 | 563.8 / 545.7 | 456.9 / 433.8 | **358.9** | **1.52×** | **1.21×** |
+| `C = 16` | 4 | 8 / 8 | 679.4 / 672.3 | 505.9 / 489.1 | **431.6** | **1.56×** | **1.13×** |
+| `C = 32` | 8 | 8 / 8 | 878.3 / 875.1 | 568.1 / 555.2 | **461.7** | **1.90×** | **1.20×** |
+| `C = 64` | 16 | 8 / 8 | 1234.2 / 1222.4 | 629.0 / 614.5 | **501.7** | **2.44×** | **1.23×** |
+| `C = 128` | 32 | 8 / 8 | 2028.0 / 1986.0 | 719.4 / 698.1 | **524.3** | **3.79×** | **1.33×** |
+
+Running `SharedExpert` on an auxiliary NPU stream alongside `HCCL + GMM` or 2-level `HCCL + UB4 MegaMoE` contends for the same `28 AIC / 56 AIV` cores and HBM3 controllers, saving only `1%–5%` median latency while causing cross-stream tail spikes (`P95 = 1,494.4 µs` on 2-stream `2-Level UB4` and `2,928.1 µs` on 2-stream `HCCL+GMM` at `C = 128`, vs **`528.1 µs` (`2.83×`–`5.54×` lower `P95`)** on single-kernel `RailMegaMoE`).
+
 ### End-to-End `vllm-ascend` Decode
 
 On a 78-layer MoE decoder (`75` MoE + `3` dense, `EP16 = DP8 × TP2`, `MTP5`, `FULL_DECODE_ONLY` `ACLGraph`, lossless `bf16_exact`), RailMegaMoE reduces step latency by **8.6%–11.9%** across `C = 1..48`, improves pure-decode throughput by up to **+17.8%** (`1,767.2 -> 2,081.2 tok/s` at `C = 48`), and cuts `ACLGraph` compile time by **42.8%**. See [`examples/vllm_ascend/README.md`](examples/vllm_ascend/README.md) for the full breakdown.
@@ -211,8 +229,11 @@ python3 tests/cpu_emu/run_cpu_ci.py --compile-cann "$ASCEND_HOME_PATH"
 # End-to-end bit-exactness, NPUGraph replay, and dynamic idle-DP tests
 torchrun --nnodes=1 --nproc-per-node=16 tests/test_npu_rail_megamoe.py --out-json npu_verify.json
 
-# Low-to-high concurrency 16-NPU sublayer latency benchmark
+# Low-to-high concurrency 16-NPU sublayer latency benchmark (W4A4 + W8A8)
 torchrun --nnodes=1 --nproc-per-node=16 benchmarks/bench_ep16_sublayer.py --out-json bench_ep16.json
+
+# 16-NPU W8A8_MXFP8 single-stream & dual-stream overlap benchmark vs HCCL+GMM & 2-level UB4 MegaMoE
+torchrun --nnodes=1 --nproc-per-node=16 benchmarks/bench_w8a8_vs_hccl_multistream.py --out-json bench_w8a8.json
 ```
 
 ## Acknowledgements

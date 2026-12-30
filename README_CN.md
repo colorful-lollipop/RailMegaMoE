@@ -6,7 +6,7 @@ RailMegaMoE 是面向 **昇腾 950PR (`dav-3510`)** NPU 的单内核分层混合
 
 在 16 卡昇腾 950PR 服务器上，高带宽 `UB_MEM` 对称内存的物理域为 4 卡岛。直接叠加 16 卡扁平 PCIe IPC 会耗尽 PCIe ATU 表项，而将跨岛通信与计算拆成多阶段算子则会带来显著的核启动与同步开销。RailMegaMoE 采用两级分层轨道拓扑——每张 NPU 仅映射岛内 4 卡 `UB_MEM` 与最多 3 个同车道跨岛 PCIe Peer——将整个 MoE 子层融合进单次可被 `NPUGraph` / `ACLGraph` 捕获的 kernel 发射中。
 
-在保持代码轻量的同时（CANN 9.2+ 下 21 个 `dav-3510` ELF 变体全部 0 告警编译，并配套无卡 16 线程逐比特 C++20 并发仿真器），RailMegaMoE 在 16 卡 950PR 真机上将单子层耗时最高降低 **2.25×**（`97.7 µs` vs `219.9 µs`），并在 `vllm-ascend` 中实现最高 **+17.8%** 的纯 Decode 吞吐提升。
+在保持代码轻量的同时（CANN 9.2+ 下 21 个 `dav-3510` ELF 变体全部 0 告警编译，并配套无卡 16 线程逐比特 C++20 并发仿真器），RailMegaMoE 在 16 卡 950PR 真机上将 `W4A4` 单子层耗时最高降低 **2.25×**（`97.7 µs` vs `219.9 µs`），在 `W8A8` 场景相比 16 卡 `HCCL + GroupedMatmul` 最高提速 **3.87×**（相比双流重叠的二级四卡分组 `HCCL + UB4 MegaMoE` 中位数最高提速 **1.67×**、`P95` 尾延迟最高降低 **2.83×**），并在 `vllm-ascend` 中实现最高 **+17.8%** 的纯 Decode 吞吐提升。
 
 ## 架构设计
 
@@ -189,6 +189,24 @@ next_ag_hidden, next_residual = sublayer(hidden_shard_bf16, residual_shard_bf16)
 | `384e Top-6` | 16 | 281.5 | **166.8** | **1.69×** |
 | `128e Top-3` 投机草稿层 | 4 | 168.0 | **79.6** | **2.11×** |
 
+### W8A8 路由 + W8A8 共享专家（单流与双流重叠对比）
+
+256 路由专家（`Top-8`，原生 `W8A8_MXFP8` 直通 `GM -> L1B`）+ 1 个 `W8A8` 共享专家，`H = 6144`，`I = 2048`，`TP2 × DP8 × EP16`，全子层 + 出口 `AddRMSNorm` + 岛内 UB2 `TP2 AllGather`：
+
+| 并发档位 | 单卡行数 | 活跃 DP | 16 卡 `HCCL+GMM` 单流 / 双流 (µs) | 二级四卡 `HCCL+UB4` 单流 / 双流 (µs) | RailMegaMoE W8A8 (µs) | 对比 `HCCL+GMM` (双流) | 对比 `二级 UB4` (双流) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `C = 1` | 2 | 1 / 8 | 561.2 / 546.7 | 258.1 / 240.9 | **154.6** | **3.54×** | **1.56×** |
+| `C = 2` | 2 | 2 / 8 | 558.7 / 545.6 | 297.6 / 282.0 | **198.3** | **2.75×** | **1.42×** |
+| `C = 4` | 2 | 4 / 8 | 558.7 / 545.1 | 405.3 / 387.7 | **298.7** | **1.83×** | **1.30×** |
+| `B = 1` | 1 | 8 / 8 | 499.5 / 480.3 | 409.3 / 395.2 | **328.0** | **1.46×** | **1.21×** |
+| `C = 8` | 2 | 8 / 8 | 563.8 / 545.7 | 456.9 / 433.8 | **358.9** | **1.52×** | **1.21×** |
+| `C = 16` | 4 | 8 / 8 | 679.4 / 672.3 | 505.9 / 489.1 | **431.6** | **1.56×** | **1.13×** |
+| `C = 32` | 8 | 8 / 8 | 878.3 / 875.1 | 568.1 / 555.2 | **461.7** | **1.90×** | **1.20×** |
+| `C = 64` | 16 | 8 / 8 | 1234.2 / 1222.4 | 629.0 / 614.5 | **501.7** | **2.44×** | **1.23×** |
+| `C = 128` | 32 | 8 / 8 | 2028.0 / 1986.0 | 719.4 / 698.1 | **524.3** | **3.79×** | **1.33×** |
+
+在昇腾 950PR 上将 `SharedExpert` 放到辅助流与主计算流的 `HCCL + GMM` 或二级 `HCCL + UB4 MegaMoE` 并行时，两条硬件流会争抢同一组 `28 AIC / 56 AIV` 核与 HBM3 带宽，中位数仅节省 `1%–5%`，却在高并发下引发跨流调度尾延迟尖峰（`C = 128` 时双流 `二级 UB4` 的 `P95` 升至 `1,494.4 µs`、双流 `HCCL+GMM` 升至 `2,928.1 µs`，而单内核确定性编排的 `RailMegaMoE` `P95` 仅为 **`528.1 µs`，尾延迟降低 `2.83×`–`5.54×`**）。
+
 ### `vllm-ascend` 端到端 Decode 收益
 
 在 78 层 MoE 模型（`75` MoE 层 + `3` Dense 层，`EP16 = DP8 × TP2`，`MTP5`，`FULL_DECODE_ONLY` `ACLGraph`，无损 `bf16_exact`）上，RailMegaMoE 在 `C = 1..48` 并发区间将单步耗时降低 **8.6%–11.9%**，纯 Decode 吞吐最高提升 **+17.8%**（`C = 48` 时由 `1,767.2` 提升至 `2,081.2 tok/s`），并将 `ACLGraph` 编译时间缩短 **42.8%**。完整拆解见 [`examples/vllm_ascend/README.md`](examples/vllm_ascend/README.md)。
@@ -211,8 +229,11 @@ python3 tests/cpu_emu/run_cpu_ci.py --compile-cann "$ASCEND_HOME_PATH"
 # 端到端逐比特精度、NPUGraph 重放与动态空闲 DP 测试
 torchrun --nnodes=1 --nproc-per-node=16 tests/test_npu_rail_megamoe.py --out-json npu_verify.json
 
-# 16 卡低至高并发子层延迟基准测试
+# 16 卡低至高并发子层延迟基准测试（W4A4 + W8A8）
 torchrun --nnodes=1 --nproc-per-node=16 benchmarks/bench_ep16_sublayer.py --out-json bench_ep16.json
+
+# 16 卡 W8A8_MXFP8 单流与双流重叠对标基准（对比 HCCL+GMM 与二级四卡 UB4 MegaMoE）
+torchrun --nnodes=1 --nproc-per-node=16 benchmarks/bench_w8a8_vs_hccl_multistream.py --out-json bench_w8a8.json
 ```
 
 ## 致谢
